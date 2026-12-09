@@ -31,6 +31,7 @@ type convState struct {
 	proxyID               int64
 	proxyURL              string
 	updated               time.Time
+	archived              bool // a confirmed older reply; use BranchConversation, never append to it directly
 }
 
 const (
@@ -44,9 +45,8 @@ var (
 	convStore = map[string]*convState{}
 )
 
-// convTake atomically consumes the longest matching proper prefix. A state is
-// never left under an old fingerprint after Google advances it: concurrent
-// duplicates and forks start fresh instead of mutating the same upstream turn.
+// convTake consumes an active head before generation. Confirmed old web turns
+// are immutable; each request must branch to a different upstream chat.
 func convTake(keys []string) (*convState, int) {
 	convMu.Lock()
 	defer convMu.Unlock()
@@ -55,9 +55,12 @@ func convTake(keys []string) (*convState, int) {
 		if !ok {
 			continue
 		}
-		delete(convStore, keys[i])
 		if time.Since(st.updated) > convTTL {
+			delete(convStore, keys[i])
 			continue
+		}
+		if !st.archived {
+			delete(convStore, keys[i])
 		}
 		copy := *st
 		return &copy, i + 1
@@ -72,6 +75,11 @@ func convPut(key string, st *convState) {
 	}
 	convMu.Lock()
 	defer convMu.Unlock()
+	if st.archived {
+		if existing, ok := convStore[key]; ok && !existing.archived {
+			return
+		}
+	}
 	snapshot := *st
 	snapshot.updated = time.Now()
 	convStore[key] = &snapshot
@@ -292,6 +300,16 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 	defer releaseSlot(p.ID)
 	proxyURL := p.URL
 	pickedOK := p.ID > 0
+	if conv.archived {
+		if conv.proxyID != p.ID || conv.proxyURL != proxyURL {
+			return &StreamResult{AccountID: conv.accountID}, fmt.Errorf("网页分支的原出口不可用")
+		}
+		account := accountByID(conv.accountID)
+		if account == nil || account.Status != "enabled" || account.AuthUser != conv.authuser {
+			return &StreamResult{AccountID: conv.accountID}, fmt.Errorf("网页分支的原账号已停用、移除或变更")
+		}
+		conv.cookie, conv.sapisid = account.Cookie, extractSAPISID(account.Cookie)
+	}
 
 	// 首轮定出口；续接沿用会话原出口（acquireSlot 已优先，但拿不到原出口时只能换，
 	// 换了续接大概率失败，靠调用方回退到全量重发兜底）。
@@ -318,6 +336,15 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 		xsrf = tok
 	}
 
+	branched := conv.archived
+	if branched {
+		child, err := branchWebConversation(conv, xsrf, proxyURL)
+		if err != nil {
+			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, err
+		}
+		*conv = child
+		logf("[conv] 从旧轮次创建独立网页分支 turn=%d", conv.turn)
+	}
 	files, err := uploadAttachments(pending, conv.cookie, conv.authuser, proxyURL)
 	if err != nil {
 		return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, err
@@ -331,6 +358,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 		// 续接：[cid, rid, rcid(登录)/""(匿名), null×6, tok26]
 		inner[2] = []interface{}{conv.cid, conv.rid, conv.rcid,
 			nil, nil, nil, nil, nil, nil, conv.tok26}
+
 	}
 	inner[6] = []interface{}{0}
 	inner[7] = 1
@@ -472,6 +500,9 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 		}
 		// 成功：回填续接状态。
 		cid, rid, rcid, tok26 := parseConvIDs(string(raw))
+		if branched && cid != conv.cid {
+			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, fmt.Errorf("网页分支续接未使用已复制的会话")
+		}
 		if cid != "" {
 			conv.cid = cid
 		}
@@ -518,14 +549,10 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		opt = options[0]
 	}
 	scope := convScopeKey(mc, tools, toolChoice, opt.requestScope)
-	conv, prefixLen := convTake(convPrefixKeys(messages, scope, opt.normalizeToolIDs))
-	if conv != nil && !conv.isLogin {
-		for _, message := range messages[prefixLen:] {
-			if hasConversationImage(message["content"]) {
-				conv, prefixLen = nil, 0
-				break
-			}
-		}
+	prefixKeys := convPrefixKeys(messages, scope, opt.normalizeToolIDs)
+	conv, prefixLen := convTake(prefixKeys)
+	if conv != nil && !conv.isLogin && containsConversationImage(messages[prefixLen:]) {
+		conv, prefixLen = nil, 0
 	}
 	fresh := conv == nil
 	pending, err := collectImages(messages[prefixLen:], "")
@@ -533,6 +560,10 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		return "", nil, nil, &attachmentInputError{err}
 	}
 
+	var parent convState
+	if !fresh {
+		parent = *conv
+	}
 	var prompt string
 	if fresh {
 		// 首轮带上 tools 指令：模型要靠它知道怎么吐 tool_call 围栏，续接轮不再重发
@@ -614,8 +645,14 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	if text == "" && len(toolCalls) == 0 {
 		return "", nil, res, fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(res.Raw))
 	}
-	// Save the exact logical assistant turn, including tool calls. Only the new
-	// head is published; tool-only replies must remain distinguishable.
+	// Keep an old turn only after we confirmed the upstream moved past it.
+	// Never resurrect an active head after a failure or cache an anonymous anchor.
+	if !fresh && !parent.archived && parent.isLogin && webConversationID.MatchString(parent.cid) &&
+		strings.HasPrefix(parent.rid, "r_") && conv.cid == parent.cid && conv.rid != "" && conv.rid != parent.rid {
+		parent.archived = true
+		convPut(prefixKeys[prefixLen-1], &parent)
+	}
+	// Save the exact logical assistant turn, including tool calls.
 	keys := convPrefixKeys(conversationMessagesWithReply(messages, text, toolCalls), scope, opt.normalizeToolIDs)
 	if len(keys) > 0 {
 		convPut(keys[len(keys)-1], conv)

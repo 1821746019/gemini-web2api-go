@@ -1085,7 +1085,7 @@ const RT_GROUPS = [
       { k: 'temporary_chat', label: '临时对话', type: 'bool',
         hint: '走网页端原生「临时对话」（inner[45]=1）：会话压根不进账号的会话列表、不用于训练，比「自动删网页会话」更干净，还省掉那次删除请求。只登录态有意义；开了「服务端多轮续接」时不生效（临时对话不留列表，多轮要靠服务端留会话）' },
       { k: 'multi_turn', label: '服务端多轮续接', type: 'bool',
-        hint: '按完整历史匹配会话，命中后复用原账号，只发送全部新增消息。支持 function calling、多条工具结果和登录态图片（只上传增量）；视频、音频、文档及专用媒体模型不生效。保持历史、模型和工具配置稳定。会话状态保存在内存，空闲 90 分钟或重启后重建。续接命中不代表 Google 模型缓存命中。默认关' },
+        hint: '按完整历史匹配会话，命中后复用原账号，只发送全部新增消息。支持 function calling、多条工具结果和登录态图片（只上传增量）；视频、音频、文档及专用媒体模型不生效。保持历史、模型和工具配置稳定。回退旧轮次的网页分支为实验功能，模型可能读不到已复制的历史。快照保存在内存，90 分钟过期或重启后重建。续接命中不代表 Google 模型缓存命中。默认关' },
       { k: 'image_upscale', label: '生图下载原图/放大', type: 'bool',
         hint: '出图后照网页「下载」按钮那样取图：Ultra 号的图会放大到宽高各 2 倍（1376×768 → 2752×1536），普通号拿到未重新压缩的原始文件（尺寸不变、画质更好）。每张图多一次请求，返回体积大几倍。只登录态生效，取不到就退回原来那张，不会重新生成。默认关' },
       { k: 'anon_first', label: '匿名优先', type: 'bool',
@@ -2626,8 +2626,8 @@ const I18N_EN = {
   '走网页端原生「临时对话」（inner[45]=1）：会话压根不进账号的会话列表、不用于训练，比「自动删网页会话」更干净，还省掉那次删除请求。只登录态有意义；开了「服务端多轮续接」时不生效（临时对话不留列表，多轮要靠服务端留会话）':
     'Uses web-native "Temporary Chat" (inner[45]=1): conversations never enter account history and are not used for training. Cleaner than auto-delete and eliminates the delete request. Effective only when logged in; inactive if "Server multi-turn resume" is enabled (temporary chat leaves no history, multi-turn requires server sessions)',
   '服务端多轮续接': 'Server multi-turn resume',
-  '按完整历史匹配会话，命中后复用原账号，只发送全部新增消息。支持 function calling、多条工具结果和登录态图片（只上传增量）；视频、音频、文档及专用媒体模型不生效。保持历史、模型和工具配置稳定。会话状态保存在内存，空闲 90 分钟或重启后重建。续接命中不代表 Google 模型缓存命中。默认关':
-    'Matches sessions against full history, reuses the original account and sends all new messages. Supports function calling, batches of tool results, and incremental image uploads in signed-in conversations. Video, audio, documents and dedicated media models are excluded. Keep history, model and tool configuration stable. State stays in memory and is rebuilt after 90 idle minutes or a restart. Session reuse does not indicate a Google model cache hit. Off by default',
+  '按完整历史匹配会话，命中后复用原账号，只发送全部新增消息。支持 function calling、多条工具结果和登录态图片（只上传增量）；视频、音频、文档及专用媒体模型不生效。保持历史、模型和工具配置稳定。回退旧轮次的网页分支为实验功能，模型可能读不到已复制的历史。快照保存在内存，90 分钟过期或重启后重建。续接命中不代表 Google 模型缓存命中。默认关':
+    'Matches sessions against full history, reuses the original account and sends all new messages. Supports function calling, batches of tool results, and incremental image uploads in signed-in conversations. Video, audio, documents and dedicated media models are excluded. Keep history, model and tool configuration stable. Web branching after rewind is experimental: the model may not see the copied history. In-memory snapshots expire after 90 minutes or a restart. Session reuse does not indicate a Google model cache hit. Off by default',
   '生图下载原图/放大': 'Full-size image download',
   '出图后照网页「下载」按钮那样取图：Ultra 号的图会放大到宽高各 2 倍（1376×768 → 2752×1536），普通号拿到未重新压缩的原始文件（尺寸不变、画质更好）。每张图多一次请求，返回体积大几倍。只登录态生效，取不到就退回原来那张，不会重新生成。默认关':
     'Fetches generated images the way the web app\'s Download button does: on Ultra accounts the image is upscaled 2× in each dimension (1376×768 → 2752×1536); other accounts get the original file instead of the recompressed preview (same size, better quality). One extra request per image and a several-times larger response. Signed-in only; if it fails the regular image is returned, nothing is regenerated. Off by default',

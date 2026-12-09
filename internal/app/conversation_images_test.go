@@ -15,21 +15,7 @@ import (
 
 func TestGeminiMultiTurnUploadsOnlyNewImages(t *testing.T) {
 	resetConversationTestState(t)
-	id := addTestAccount(t, "conversation-images")
-	cookie := accountByID(id).Cookie
-	key := xsrfKey(cookie, 0)
-	xsrfMu.Lock()
-	xsrfCache[key] = xsrfEntry{token: "test-xsrf", pushID: "test-push", pctx: "test-pctx", fetched: time.Now()}
-	xsrfMu.Unlock()
-	tierMu.Lock()
-	tierCache[key] = tierEntry{tier: 1, fetched: time.Now(), ttl: time.Hour}
-	tierMu.Unlock()
-	t.Cleanup(func() {
-		invalidateXSRF(cookie)
-		tierMu.Lock()
-		delete(tierCache, key)
-		tierMu.Unlock()
-	})
+	cookie := seedConversationTestLogin(t, "conversation-images")
 
 	var uploads, prompts, anchors []string
 	var refsPerTurn []int
@@ -129,4 +115,25 @@ func TestGeminiMultiTurnUploadsOnlyNewImages(t *testing.T) {
 	if anchors[4] != "" || refsPerTurn[4] != 2 || !strings.Contains(prompts[4], "new screenshot") {
 		t.Errorf("edited image should not match the old history: %q refs=%v prompt=%q", anchors, refsPerTurn, prompts[4])
 	}
+}
+
+func seedConversationTestLogin(t *testing.T, label string) string {
+	t.Helper()
+	id := addTestAccount(t, label)
+	cookie := accountByID(id).Cookie
+	key := xsrfKey(cookie, 0)
+	xsrfMu.Lock()
+	xsrfCache[key] = xsrfEntry{token: "test-xsrf", pushID: "test-push", pctx: "test-pctx", fetched: time.Now()}
+	xsrfMu.Unlock()
+	tierMu.Lock()
+	tierCache[key] = tierEntry{tier: 1, fetched: time.Now(), ttl: time.Hour}
+	tierMu.Unlock()
+	t.Cleanup(func() {
+		invalidateXSRF(cookie)
+		tierMu.Lock()
+		delete(tierCache, key)
+		tierMu.Unlock()
+	})
+
+	return cookie
 }
