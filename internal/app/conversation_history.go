@@ -99,7 +99,11 @@ func normalizeConversationMessages(messages []map[string]interface{}) []map[stri
 		if role == "" {
 			role = "user"
 		}
-		m := map[string]interface{}{"role": role, "content": contentToString(source["content"])}
+		content := interface{}(contentToString(source["content"]))
+		if hasConversationImage(source["content"]) {
+			content = source["content"]
+		}
+		m := map[string]interface{}{"role": role, "content": content}
 		for _, field := range []string{"name", "tool_call_id"} {
 			if v := getStr(source, field); v != "" {
 				m[field] = v
@@ -119,7 +123,7 @@ func normalizeConversationMessages(messages []map[string]interface{}) []map[stri
 		}
 		if role == "assistant" && len(result) > 0 && getStr(result[len(result)-1], "role") == "assistant" {
 			prev := result[len(result)-1]
-			prev["content"] = getStr(prev, "content") + getStr(m, "content")
+			prev["content"] = contentToString(prev["content"]) + contentToString(m["content"])
 			if len(calls) > 0 {
 				all := append(conversationToolCalls(prev["tool_calls"]), calls...)
 				prev["tool_calls"] = conversationCallMaps(all)
@@ -129,6 +133,53 @@ func normalizeConversationMessages(messages []map[string]interface{}) []map[stri
 		result = append(result, m)
 	}
 	return result
+}
+
+func isConversationImage(part map[string]interface{}) bool {
+	switch getStr(part, "type") {
+	case "image_url", "input_image":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasConversationImage(content interface{}) bool {
+	parts, _ := content.([]interface{})
+	for _, raw := range parts {
+		part, _ := raw.(map[string]interface{})
+		if isConversationImage(part) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsConversationImage(messages []map[string]interface{}) bool {
+	for _, message := range messages {
+		if hasConversationImage(message["content"]) {
+			return true
+		}
+	}
+	return false
+}
+
+// Keep non-image attachments on the existing independent-request path.
+func useMultiTurn(mc ModelConfig, messages []map[string]interface{}) bool {
+	if !rtCfg().MultiTurn || mc.Tool != 0 {
+		return false
+	}
+	for _, msg := range messages {
+		parts, _ := msg["content"].([]interface{})
+		for _, raw := range parts {
+			part, _ := raw.(map[string]interface{})
+			switch getStr(part, "type") {
+			case "video_url", "input_video", "input_audio", "file", "input_file":
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Model/tool policy changes require a fresh upstream conversation because the
@@ -160,7 +211,24 @@ func convPrefixKeys(messages []map[string]interface{}, scope string, normalizeTo
 		messages = conversationWithoutWireIDs(messages)
 	}
 	for _, m := range messages {
-		b, _ := json.Marshal(m)
+		frame := m
+		if parts, ok := m["content"].([]interface{}); ok {
+			frame = make(map[string]interface{}, len(m))
+			for k, v := range m {
+				frame[k] = v
+			}
+			var images []string
+			for _, raw := range parts {
+				part, _ := raw.(map[string]interface{})
+				if isConversationImage(part) {
+					payload, _ := json.Marshal(part)
+					images = append(images, hashStr(string(payload)))
+				}
+			}
+			frame["content"] = contentToString(parts)
+			frame["images"] = images
+		}
+		b, _ := json.Marshal(frame)
 		h.Write(b)
 		h.Write([]byte{'\n'})
 		keys = append(keys, hex.EncodeToString(h.Sum(nil)))

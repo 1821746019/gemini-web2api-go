@@ -283,7 +283,7 @@ func convXSRF(conv *convState, proxyURL string) (string, error) {
 // streamGenerateConv 发一路会话的一轮。turn==0 是首轮（建会话），>0 是续接（只发新消息）。
 // 整条会话绑定 conv.cookie / conv.proxyID，中途不换号不换出口。成功后回填 conv 的
 // cid/rid/rcid/tok26 和 turn+1，供下一轮续接。
-func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
+func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending []pendingUpload,
 	onDelta, onReasoning func(string)) (*StreamResult, error) {
 	p, slotOK, slotErr := acquireSlot(conv.proxyID)
 	if !slotOK {
@@ -318,8 +318,12 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 		xsrf = tok
 	}
 
+	files, err := uploadAttachments(pending, conv.cookie, conv.authuser, proxyURL)
+	if err != nil {
+		return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, err
+	}
 	inner := make([]interface{}, innerSlots)
-	inner[0] = []interface{}{prompt, 0, nil, nil, nil, nil, 0}
+	inner[0] = webMessage(prompt, files)
 	inner[1] = []interface{}{"en"}
 	if conv.turn == 0 {
 		inner[2] = []interface{}{"", "", "", nil, nil, nil, nil, nil, nil, ""}
@@ -504,7 +508,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 //   - 命中已知历史前缀 → 发全部新增消息（user 或 tool 结果），历史留服务端。
 //   - 没命中 → 新建会话，首轮发全量拼接的历史（含 tools 指令，把当前上下文交给服务端）。
 //
-// 支持 tools（续接里也解析 ```tool_call``` 围栏）；图片走原单轮路径（callGemini）。
+// 工具结果和图片只发送新增部分。无登录态的会话不能引用图片，改用登录号建会话。
 func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	tools []map[string]interface{}, toolChoice interface{},
 	onDelta, onReasoning func(string), options ...conversationOptions) (string, []ToolCall, *StreamResult, error) {
@@ -515,7 +519,19 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	}
 	scope := convScopeKey(mc, tools, toolChoice, opt.requestScope)
 	conv, prefixLen := convTake(convPrefixKeys(messages, scope, opt.normalizeToolIDs))
+	if conv != nil && !conv.isLogin {
+		for _, message := range messages[prefixLen:] {
+			if hasConversationImage(message["content"]) {
+				conv, prefixLen = nil, 0
+				break
+			}
+		}
+	}
 	fresh := conv == nil
+	pending, err := collectImages(messages[prefixLen:], "")
+	if err != nil {
+		return "", nil, nil, &attachmentInputError{err}
+	}
 
 	var prompt string
 	if fresh {
@@ -532,15 +548,12 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	// 报错作废这路会话，客户端重试时当新会话全量重发，自然挑到别的号。
 	exclude := map[int64]bool{}
 	var res *StreamResult
-	var err error
 	for try := 0; try < maxCookieTries; try++ {
 		if fresh {
 			conv = &convState{}
 			// 有 cookie 池就用登录号（能力更全），否则匿名（首轮就地拿 session cookie）。
-			// #20 匿名优先：模型不需要登录态时不占号（多轮已被 gate 限成无图无工具，附件
-			// 恒无，所以第二个参数传 false）。必须在调用前短路：挑号会更新
-			// last_used_at，调了不用等于白占一轮。
-			if !anonFirstEligible(mc, false) {
+			// 图片必须使用登录号；挑号会更新 last_used_at，匿名优先时不预占。
+			if !anonFirstEligible(mc, len(pending) > 0) {
 				a, _, perr := pickAccountForModel(mc, exclude)
 				if perr != nil {
 					// 换号时已经没号可挑：上一个号是取不到 XSRF，就报它，别说成降级
@@ -566,7 +579,10 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 				}
 			}
 		}
-		res, err = runConversationTurn(prompt, mc, conv, onDelta, onReasoning)
+		if len(pending) > 0 && !conv.isLogin {
+			return "", nil, nil, &attachmentInputError{errors.New("image input needs an available Google account cookie")}
+		}
+		res, err = runConversationTurn(prompt, mc, conv, pending, onDelta, onReasoning)
 		// 新会话的号取不到 XSRF（convXSRF 里已记过失败）：排除它，换下一个号。
 		var unusable *convAccountUnusableError
 		if fresh && errors.As(err, &unusable) && unusable.AccountID > 0 {

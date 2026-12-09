@@ -298,7 +298,7 @@ func writeGeminiCallError(w http.ResponseWriter, err error) {
 			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(e.RetryAfter.Seconds()))))
 		}
 		writeGeminiError(w, 429, e.Error())
-	case *PromptTooLongError:
+	case *PromptTooLongError, *attachmentInputError:
 		writeGeminiError(w, 400, e.Error())
 	case *RateLimitError:
 		writeGeminiError(w, 429, e.Error())
@@ -491,6 +491,7 @@ type geminiCall struct {
 	tools        []map[string]interface{}
 	toolChoice   interface{}
 	images       []pendingUpload
+	multiTurn    bool
 	prompt       string
 	latest       string
 	requestScope string
@@ -514,24 +515,28 @@ func prepareGemini(w http.ResponseWriter, r *http.Request, model string) (*gemin
 		writeGeminiError(w, 400, err.Error())
 		return nil, false
 	}
-	images, err := collectImages(messages, "")
-	if err != nil {
-		writeGeminiError(w, 400, err.Error())
-		return nil, false
+	multiTurn := useMultiTurn(modelCfg, messages)
+	var images []pendingUpload
+	if !multiTurn {
+		images, err = collectImages(messages, "")
+		if err != nil {
+			writeGeminiError(w, 400, err.Error())
+			return nil, false
+		}
 	}
 	prompt, latest := messagesToPrompt(messages, tools, toolChoice)
-	if strings.TrimSpace(prompt) == "" && len(images) == 0 {
+	if strings.TrimSpace(prompt) == "" && len(images) == 0 && !(multiTurn && containsConversationImage(messages)) {
 		writeGeminiError(w, 400, "contents is empty")
 		return nil, false
 	}
 	return &geminiCall{req: req, modelName: modelName, modelCfg: modelCfg, messages: messages,
-		tools: tools, toolChoice: toolChoice, images: images, prompt: prompt, latest: latest,
+		tools: tools, toolChoice: toolChoice, images: images, multiTurn: multiTurn, prompt: prompt, latest: latest,
 		requestScope: conversationRequestScope(r, "", "")}, true
 }
 
 // run 调上游；多轮开关的分流跟 /v1/chat/completions 一致。
 func (g *geminiCall) run(onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
-	if rtCfg().MultiTurn && len(g.images) == 0 && g.modelCfg.Tool == 0 {
+	if g.multiTurn {
 		return callGeminiConv(g.messages, g.modelCfg, g.tools, g.toolChoice, onDelta, onReasoning,
 			conversationOptions{requestScope: g.requestScope, normalizeToolIDs: true})
 	}

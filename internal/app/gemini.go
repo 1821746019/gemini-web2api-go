@@ -468,7 +468,7 @@ var (
 	trailingBareURLRe  = regexp.MustCompile(`https?://[^\s)\]>` + "`" + `"'<]+$`)
 	// 帧尾半截的引用标记（[ / [cite / [cite: 1 …）：下一帧补全后会被 stripCiteMarkers 删掉，
 	// 先发出去就跟已发正文对不上前缀了。
-	trailingCiteRe     = regexp.MustCompile(`\[(?:c(?:i(?:t(?:e(?:_[a-z]*|:[^\]\n]*)?)?)?)?)?$`)
+	trailingCiteRe = regexp.MustCompile(`\[(?:c(?:i(?:t(?:e(?:_[a-z]*|:[^\]\n]*)?)?)?)?)?$`)
 )
 
 // trimUnstableTrailingLink 去掉帧尾还没稳定的 URL / Markdown 自动链接片段（来自 #111）。
@@ -755,33 +755,12 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		geminiBase(authUser), currentBL(proxyURL), reqid,
 	)
 
-	// 附件上传要 cookie，而且必须走跟正式请求同一个号、同一个出口，所以排在这里。
-	if len(pending) > 0 {
-		if cookieStr == "" {
-			return attrib(fmt.Errorf("attachment input needs a Google account cookie: " +
-				"anonymous uploads succeed but referencing them in a conversation is " +
-				"rejected upstream. Add a cookie in the admin panel (Cookie pool)"))
-		}
-		nImg, nVid, nAudio, nFile := 0, 0, 0, 0
-		for _, u := range pending {
-			ref, uerr := uploadBytes(cookieStr, authUser, proxyURL, u.Data, u.Name, u.Mime)
-			if uerr != nil {
-				return attrib(fmt.Errorf("上传附件 %s 失败: %w", u.Name, uerr))
-			}
-			files = append(files, fileRef{Ref: ref, Name: u.Name, Kind: u.Kind, Mime: u.Mime})
-			switch {
-			case u.Kind == 1:
-				nImg++
-			case u.Kind == 2:
-				nVid++
-			case strings.HasPrefix(u.Mime, "audio/"):
-				nAudio++
-			default:
-				nFile++
-			}
-		}
-		logf("[attachments] 上传了 %d 张图 / %d 个视频 / %d 个音频 / %d 个文件", nImg, nVid, nAudio, nFile)
+	// 附件和正式请求必须绑定同一个账号和出口。
+	attachments, err := uploadAttachments(pending, cookieStr, authUser, proxyURL)
+	if err != nil {
+		return attrib(err)
 	}
+	files = append(files, attachments...)
 
 	// prompt 超长时转成文本附件。要等挑完号和出口才能做：上传要 cookie，
 	// 而且必须走跟正式请求同一个出口。
@@ -799,30 +778,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 	}
 
 	inner := make([]interface{}, innerSlots)
-	if len(files) > 0 {
-		// 形状逐字取自浏览器抓包：
-		//   [[[路径, 类型, null, mime], "文件名", null×6, [0]], …]
-		// 类型位是 1=图片 / 2=视频 / 3=普通文件 / 4=音频。
-		refs := make([]interface{}, 0, len(files))
-		for _, f := range files {
-			kind := f.Kind
-			if kind == 0 {
-				kind = 3
-			}
-			mime := f.Mime
-			if mime == "" {
-				mime = "text/plain"
-			}
-			refs = append(refs, []interface{}{
-				[]interface{}{f.Ref, kind, nil, mime}, f.Name,
-				nil, nil, nil, nil, nil, nil,
-				[]interface{}{0},
-			})
-		}
-		inner[0] = []interface{}{prompt, 0, nil, refs, nil, nil, 0}
-	} else {
-		inner[0] = []interface{}{prompt, 0, nil, nil, nil, nil, 0}
-	}
+	inner[0] = webMessage(prompt, files)
 	inner[1] = []interface{}{"en"}
 	inner[2] = []interface{}{"", "", "", nil, nil, nil, nil, nil, nil, ""}
 	inner[6] = []interface{}{0}

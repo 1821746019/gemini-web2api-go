@@ -34,6 +34,9 @@ type pendingUpload struct {
 	Kind int // 1=图片，2=视频，3=普通文件，4=音频
 }
 
+// attachmentInputError distinguishes invalid input from an upstream upload failure.
+type attachmentInputError struct{ error }
+
 // collectImages 从 OpenAI 格式的 messages 里收集附件（图片、视频、文档、音频）。
 //
 // 文档/音频认 file、input_file 和 Chat 的 input_audio；图片/视频认 image_url、input_image、

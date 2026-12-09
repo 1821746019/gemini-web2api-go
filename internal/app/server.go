@@ -292,15 +292,19 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 图片先解出来带着，真正上传要等挑完账号和出口（见 streamGenerate）。
-	images, err := collectImages(messages, "")
-	if err != nil {
-		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{
-			"message": err.Error(), "type": "invalid_request_error"}})
-		return
+	multiTurn := useMultiTurn(modelCfg, messages)
+	var images []pendingUpload
+	if !multiTurn {
+		images, err = collectImages(messages, "")
+		if err != nil {
+			writeJSON(w, 400, map[string]interface{}{"error": map[string]string{
+				"message": err.Error(), "type": "invalid_request_error"}})
+			return
+		}
 	}
 
 	prompt, latest := messagesToPrompt(messages, tools, req["tool_choice"])
-	if strings.TrimSpace(prompt) == "" && len(images) == 0 {
+	if strings.TrimSpace(prompt) == "" && len(images) == 0 && !(multiTurn && containsConversationImage(messages)) {
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{"message": "empty prompt"}})
 		return
 	}
@@ -337,7 +341,7 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	var text string
 	var toolCalls []ToolCall
 	var res *StreamResult
-	if rtCfg().MultiTurn && len(images) == 0 && modelCfg.Tool == 0 {
+	if multiTurn {
 		// 多轮：按历史前缀识别续接，命中就只发新消息、历史留服务端。带 tools 也走这条。
 		text, toolCalls, res, err = callGeminiConv(messages, modelCfg, tools, req["tool_choice"], onDelta, onReasoning, conversationOptions{requestScope: conversationRequestScope(r, getStr(req, "prompt_cache_key"), getStr(req, "user"))})
 	} else {
@@ -357,6 +361,11 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		if downgraded {
 			writeModelDowngraded(w, mde)
+			return
+		}
+		if invalid, ok := err.(*attachmentInputError); ok {
+			writeJSON(w, 400, map[string]interface{}{"error": map[string]string{
+				"message": invalid.Error(), "type": "invalid_request_error"}})
 			return
 		}
 		if ptl, ok := err.(*PromptTooLongError); ok {
@@ -533,15 +542,19 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	images, err := collectImages(messages, "")
-	if err != nil {
-		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{
-			"message": err.Error(), "type": "invalid_request_error"}})
-		return
+	multiTurn := useMultiTurn(modelCfg, messages)
+	var images []pendingUpload
+	if !multiTurn {
+		images, err = collectImages(messages, "")
+		if err != nil {
+			writeJSON(w, 400, map[string]interface{}{"error": map[string]string{
+				"message": err.Error(), "type": "invalid_request_error"}})
+			return
+		}
 	}
 
 	prompt, latest := messagesToPrompt(messages, tools, req["tool_choice"])
-	if strings.TrimSpace(prompt) == "" && len(images) == 0 {
+	if strings.TrimSpace(prompt) == "" && len(images) == 0 && !(multiTurn && containsConversationImage(messages)) {
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{"message": "empty input"}})
 		return
 	}
@@ -642,7 +655,7 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 	var text string
 	var toolCalls []ToolCall
 	var res *StreamResult
-	if rtCfg().MultiTurn && len(images) == 0 && modelCfg.Tool == 0 {
+	if multiTurn {
 		text, toolCalls, res, err = callGeminiConv(messages, modelCfg, tools, req["tool_choice"], onDelta, nil, conversationOptions{requestScope: conversationRequestScope(r, getStr(req, "prompt_cache_key"), getStr(req, "user"))})
 	} else {
 		text, toolCalls, res, err = callGemini(prompt, latest, modelCfg, tools, images, onDelta, nil)
@@ -674,6 +687,11 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 		}
 		if downgraded {
 			writeModelDowngraded(w, mde)
+			return
+		}
+		if invalid, ok := err.(*attachmentInputError); ok {
+			writeJSON(w, 400, map[string]interface{}{"error": map[string]string{
+				"message": invalid.Error(), "type": "invalid_request_error"}})
 			return
 		}
 		if ptl, ok := err.(*PromptTooLongError); ok {
