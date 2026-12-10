@@ -34,6 +34,7 @@ func startScheduler() {
 			select {
 			case <-hourly.C:
 				aggregateHourlyCatchup()
+				convSweep()
 			case <-daily.C:
 				aggregateDailyCatchup()
 			case <-retention.C:

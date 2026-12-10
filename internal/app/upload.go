@@ -15,6 +15,59 @@ import (
 // 那条路（同样能传成功），选两步只为跟浏览器一致。
 const uploadHost = "https://push.clients6.google.com/upload/"
 
+// Upload using the same identity and route as the request that will reference the files.
+func uploadAttachments(pending []pendingUpload, cookie string, authuser int, proxyURL string) ([]fileRef, error) {
+	if len(pending) == 0 {
+		return nil, nil
+	}
+	if cookie == "" {
+		return nil, fmt.Errorf("attachment input needs a Google account cookie: anonymous uploads cannot be referenced in a conversation. Add a cookie in the admin panel (Cookie pool)")
+	}
+	files := make([]fileRef, 0, len(pending))
+	var images, videos, audio, documents int
+	for _, u := range pending {
+		ref, err := uploadBytes(cookie, authuser, proxyURL, u.Data, u.Name, u.Mime)
+		if err != nil {
+			return nil, fmt.Errorf("上传附件 %s 失败: %w", u.Name, err)
+		}
+		files = append(files, fileRef{Ref: ref, Name: u.Name, Kind: u.Kind, Mime: u.Mime})
+		switch {
+		case u.Kind == 1:
+			images++
+		case u.Kind == 2:
+			videos++
+		case strings.HasPrefix(u.Mime, "audio/"):
+			audio++
+		default:
+			documents++
+		}
+	}
+	logf("[attachments] 上传了 %d 张图 / %d 个视频 / %d 个音频 / %d 个文件", images, videos, audio, documents)
+	return files, nil
+}
+
+func webMessage(prompt string, files []fileRef) []interface{} {
+	var attachments interface{}
+	if len(files) > 0 {
+		refs := make([]interface{}, 0, len(files))
+		for _, file := range files {
+			kind, mime := file.Kind, file.Mime
+			if kind == 0 {
+				kind = 3
+			}
+			if mime == "" {
+				mime = "text/plain"
+			}
+			refs = append(refs, []interface{}{
+				[]interface{}{file.Ref, kind, nil, mime}, file.Name,
+				nil, nil, nil, nil, nil, nil, []interface{}{0},
+			})
+		}
+		attachments = refs
+	}
+	return []interface{}{prompt, 0, nil, attachments, nil, nil, 0}
+}
+
 // uploadBytes 上传原始字节并声明文件 MIME，返回引用路径（形如 /contrib_service/ttl_1d/…）。
 //
 // 匿名也能传成功，但传上去的文件在对话里引用会被回 1100，所以调用方要自己确保有 cookie。

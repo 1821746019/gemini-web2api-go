@@ -52,10 +52,9 @@ type RuntimeConfig struct {
 	MaxPromptBytes int `json:"max_prompt_bytes"`
 	// MultiTurn 开启后走 Gemini 原生 conversation_id 服务端多轮：按历史前缀识别续接，
 	// 命中就只发最新一句、历史留服务端，绕开单请求字节墙。匿名/登录都行，见 conversation.go。
-	// 默认 false（保持现有"每轮拼全量 prompt"行为）。实测多轮不放大上下文窗口，只让长
-	// 对话不撞单请求墙——对 Codex 这类长会话有用，对"喂长文档"没用。
+	// 默认 true。实测多轮不放大上下文窗口，只让长对话不撞单请求墙。
 	MultiTurn bool `json:"multi_turn"`
-	// 出完结果自动删掉 gemini.google.com 上的这条会话（#19）。只登录态生效。默认 false。
+	// 出完结果（或多轮会话过期/淘汰后）自动删掉 gemini.google.com 上的会话（#19）。只登录态生效。默认 true。
 	AutoDeleteConversation bool `json:"auto_delete_conversation"`
 	// 匿名优先（#20）：不需要登录态能力的请求（纯文本、非思考、无工具、无图）走匿名、
 	// 不占 cookie 账号，省账号额度；需要登录才挑号。默认 false，见 modelNeedsLogin。
