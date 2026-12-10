@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -462,15 +463,36 @@ func artifactParts(arts []MediaArtifact) []interface{} {
 }
 
 // geminiUsage 按 Google 的口径：candidatesTokenCount 不含思考，totalTokenCount 含。
+// 网页端只吐思考摘要，按 thoughts_token_multiplier 放大估算真实思考 Token 占用；
+// 工具调用（functionCall）也计入 candidatesTokenCount，避免纯调工具回合输出记成 0。
 func geminiUsage(prompt string, t geminiTurn) map[string]int {
-	in, out := countTokens(prompt), countTokens(t.text)
+	in := countTokens(prompt)
+	out := countTokens(responseTextForStats(t.text, t.calls))
 	u := map[string]int{"promptTokenCount": in, "candidatesTokenCount": out, "totalTokenCount": in + out}
 	if t.reasoning != "" {
-		th := countTokens(t.reasoning)
+		mult := rtCfg().ThoughtsTokenMultiplier
+		if mult < 1 {
+			mult = 1
+		}
+		th := countTokens(t.reasoning) * mult
 		u["thoughtsTokenCount"] = th
 		u["totalTokenCount"] += th
 	}
 	return u
+}
+
+func responseTextForStats(text string, calls []ToolCall) string {
+	if len(calls) == 0 {
+		return text
+	}
+	b, err := json.Marshal(callParts(calls))
+	if err != nil {
+		return text
+	}
+	if text == "" {
+		return string(b)
+	}
+	return text + "\n" + string(b)
 }
 
 func geminiCandidate(parts []interface{}, finish string) map[string]interface{} {
@@ -484,6 +506,7 @@ func geminiCandidate(parts []interface{}, finish string) map[string]interface{} 
 // prepareGemini 是 generateContent / streamGenerateContent 共用的前半段：
 // 解析、选模型、收图、拼 prompt。出错时已经写好响应。
 type geminiCall struct {
+	ctx          context.Context
 	req          *geminiAPIRequest
 	modelName    string
 	modelCfg     ModelConfig
@@ -529,7 +552,7 @@ func prepareGemini(w http.ResponseWriter, r *http.Request, model string) (*gemin
 		writeGeminiError(w, 400, "contents is empty")
 		return nil, false
 	}
-	return &geminiCall{req: req, modelName: modelName, modelCfg: modelCfg, messages: messages,
+	return &geminiCall{ctx: r.Context(), req: req, modelName: modelName, modelCfg: modelCfg, messages: messages,
 		tools: tools, toolChoice: toolChoice, images: images, multiTurn: multiTurn, prompt: prompt, latest: latest,
 		requestScope: conversationRequestScope(r, "", "")}, true
 }
@@ -538,7 +561,7 @@ func prepareGemini(w http.ResponseWriter, r *http.Request, model string) (*gemin
 func (g *geminiCall) run(onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
 	if g.multiTurn {
 		return callGeminiConv(g.messages, g.modelCfg, g.tools, g.toolChoice, onDelta, onReasoning,
-			conversationOptions{requestScope: g.requestScope, normalizeToolIDs: true})
+			conversationOptions{ctx: g.ctx, requestScope: g.requestScope, normalizeToolIDs: true})
 	}
 	return callGemini(g.prompt, g.latest, g.modelCfg, g.tools, g.images, onDelta, onReasoning)
 }
@@ -563,7 +586,7 @@ func handleGenerateContent(w http.ResponseWriter, r *http.Request, model string)
 		writeGeminiCallError(w, err)
 		return
 	}
-	recordRequest("gemini.generateContent", g.modelName, g.prompt, text, res, 200, "", false)
+	recordRequest("gemini.generateContent", g.modelName, g.prompt, responseTextForStats(text, calls), res, 200, "", false)
 
 	t := newGeminiTurn(text, calls, res)
 	var parts []interface{}
@@ -712,7 +735,7 @@ func handleStreamGenerateContent(w http.ResponseWriter, r *http.Request, model s
 		writeGeminiCallError(w, err)
 		return
 	}
-	recordRequest("gemini.streamGenerateContent", g.modelName, g.prompt, text, res, 200, "", true)
+	recordRequest("gemini.streamGenerateContent", g.modelName, g.prompt, responseTextForStats(text, calls), res, 200, "", true)
 
 	t := newGeminiTurn(text, calls, res)
 	// 补发真流式没推到的尾巴：思考在前、正文在后，保持「先思考后回答」的顺序。

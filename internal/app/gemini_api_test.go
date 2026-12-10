@@ -359,3 +359,31 @@ func TestV1GeminiAction(t *testing.T) {
 		t.Fatalf("不带冒号应 404: %d %s", w.Code, w.Body)
 	}
 }
+
+func TestGeminiUsageThoughtsMultiplierAndToolCalls(t *testing.T) {
+	initTokenizer()
+	old := rtCfg()
+	defer func() {
+		rtMu.Lock()
+		rtVal = old
+		rtMu.Unlock()
+	}()
+	rtMu.Lock()
+	rtVal.ThoughtsTokenMultiplier = 10
+	rtMu.Unlock()
+
+	calls := []ToolCall{{ID: "call_1", Type: "function", Function: ToolCallFunction{Name: "run_command", Arguments: `{"command":"go test ./..."}`}}}
+	turn := geminiTurn{reasoning: "summary reasoning text", calls: calls}
+	u := geminiUsage("hello world", turn)
+
+	wantThought := countTokens(turn.reasoning) * 10
+	if u["thoughtsTokenCount"] != wantThought {
+		t.Fatalf("thoughtsTokenCount=%d, want %d (10x)", u["thoughtsTokenCount"], wantThought)
+	}
+	if u["candidatesTokenCount"] == 0 {
+		t.Fatalf("expected non-zero candidatesTokenCount for functionCall turn: %v", u)
+	}
+	if u["totalTokenCount"] != u["promptTokenCount"]+u["candidatesTokenCount"]+u["thoughtsTokenCount"] {
+		t.Fatalf("totalTokenCount mismatch: %v", u)
+	}
+}

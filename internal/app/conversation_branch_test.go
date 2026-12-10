@@ -197,14 +197,14 @@ func TestArchivedConversationRequiresTheOriginalEnabledAccountAndRoute(t *testin
 	}
 }
 
-func TestBranchedHydrogenOmitsSlot49WhileNeonKeepsIt(t *testing.T) {
+func TestBranchedModelsOmitSlot49(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		model      string
-		wantSlot49 bool
+		name  string
+		model string
 	}{
-		{"hydrogen-branched-omits-slot49", "gemini-4-hydrogen", false},
-		{"neon-branched-keeps-slot49", "gemini-4-neon", true},
+		{"hydrogen-branched-omits-slot49", "gemini-4-hydrogen"},
+		{"neon-branched-omits-slot49", "gemini-4-neon"},
+		{"carbon-branched-omits-slot49", "gemini-4-carbon"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resetConversationTestState(t)
@@ -212,8 +212,7 @@ func TestBranchedHydrogenOmitsSlot49WhileNeonKeepsIt(t *testing.T) {
 			tierMu.Lock()
 			tierCache[xsrfKey(cookie, 0)] = tierEntry{tier: 2, fetched: time.Now(), ttl: time.Hour}
 			tierMu.Unlock()
-			var gotSlot49 any
-			var seen bool
+			var gotSlot49 []any
 			withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
 				form, err := readConversationTestForm(r)
 				if err != nil {
@@ -239,10 +238,12 @@ func TestBranchedHydrogenOmitsSlot49WhileNeonKeepsIt(t *testing.T) {
 						body = conversationTestRawWithIDs(t, "reply one", "c_source", "r_first", "rc_first")
 					case "turn two":
 						body = conversationTestRawWithIDs(t, "reply two", "c_source", "r_second", "rc_second")
-					default:
-						gotSlot49 = inner[49]
-						seen = true
+					case "branch turn":
+						gotSlot49 = append(gotSlot49, inner[49])
 						body = conversationTestRawWithIDs(t, "branch reply", "c_child", "r_branch", "rc_branch")
+					default:
+						gotSlot49 = append(gotSlot49, inner[49])
+						body = conversationTestRawWithIDs(t, "branch follow-up", "c_child", "r_branch2", "rc_branch2")
 					}
 				}
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
@@ -259,19 +260,128 @@ func TestBranchedHydrogenOmitsSlot49WhileNeonKeepsIt(t *testing.T) {
 			if _, _, _, err := callGeminiConv(append(t1, msg("user", "turn two")), mc, nil, nil, nil, nil); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, _, err := callGeminiConv(append(t1, msg("user", "branch turn")), mc, nil, nil, nil, nil); err != nil {
+			branchStart := append(append([]map[string]any{}, t1...), msg("user", "branch turn"))
+			if _, _, _, err := callGeminiConv(branchStart, mc, nil, nil, nil, nil); err != nil {
 				t.Fatal(err)
 			}
-			if !seen {
-				t.Fatal("branch turn did not reach StreamGenerate")
+			branchNext := append(append([]map[string]any{}, branchStart...), msg("assistant", "branch reply"), msg("user", "branch follow-up"))
+			if _, _, _, err := callGeminiConv(branchNext, mc, nil, nil, nil, nil); err != nil {
+				t.Fatal(err)
 			}
-			if tc.wantSlot49 && gotSlot49 != float64(40) {
-				t.Fatalf("expected inner[49]=40 for %s, got %v", tc.model, gotSlot49)
+			if len(gotSlot49) != 2 {
+				t.Fatalf("expected 2 branched StreamGenerate calls, got %d", len(gotSlot49))
 			}
-			if !tc.wantSlot49 && gotSlot49 != nil {
-				t.Fatalf("expected inner[49]=nil for %s, got %v", tc.model, gotSlot49)
+			for i, v := range gotSlot49 {
+				if v != nil {
+					t.Fatalf("call %d expected inner[49]=nil for branched %s, got %v", i, tc.model, v)
+				}
 			}
 		})
+	}
+}
+
+func TestSessionForkAndRewindInterleaving(t *testing.T) {
+	resetConversationTestState(t)
+	seedConversationTestLogin(t, "fork-interleave")
+	seq := 0
+	var events []string
+	withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+		form, err := readConversationTestForm(r)
+		if err != nil {
+			return nil, err
+		}
+		var body string
+		switch rpc := r.URL.Query().Get("rpcids"); rpc {
+		case "KDNZr":
+			var env [][][]any
+			if err := json.Unmarshal([]byte(form.Get("f.req")), &env); err != nil {
+				return nil, err
+			}
+			var args []string
+			if err := json.Unmarshal([]byte(env[0][0][1].(string)), &args); err != nil {
+				return nil, err
+			}
+			seq++
+			bcid := fmt.Sprintf("c_fork_%d", seq)
+			brid := fmt.Sprintf("r_fork_%d_0", seq)
+			events = append(events, fmt.Sprintf("branch:%s@%s->%s", args[0], args[1], bcid))
+			data := make([]any, 18)
+			data[0], data[1], data[17] = bcid, "Branch", []any{brid, args[0], args[1], "title"}
+			body = conversationTestRPC(t, rpc, []any{data})
+		case "hNvQHb":
+			bcid := fmt.Sprintf("c_fork_%d", seq)
+			brid := fmt.Sprintf("r_fork_%d_0", seq)
+			brcid := fmt.Sprintf("rc_fork_%d_0", seq)
+			turn := []any{[]any{bcid, brid}, nil, nil, []any{[]any{[]any{brcid}}, nil, nil, brcid}}
+			body = conversationTestRPC(t, rpc, []any{[]any{turn}})
+		default:
+			inner, err := decodeConversationTestMessage(form)
+			if err != nil {
+				return nil, err
+			}
+			prompt := inner[0].([]any)[0].(string)
+			ids := inner[2].([]any)
+			cid := ids[0].(string)
+			if cid == "" {
+				cid = "c_A"
+			}
+			events = append(events, fmt.Sprintf("send:%s:%s", cid, prompt))
+			body = conversationTestRawWithIDs(t, "ans:"+prompt, cid, "r_"+prompt, "rc_"+prompt)
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	rtMu.Lock()
+	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts = true, false, 1
+	rtMu.Unlock()
+	msg := func(role, text string) map[string]any { return map[string]any{"role": role, "content": text} }
+	mc := Models["gemini-4-neon"]
+	ask := func(hist ...map[string]any) {
+		t.Helper()
+		if _, _, _, err := callGeminiConv(hist, mc, nil, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Session A: A1 -> A2
+	a1 := []map[string]any{msg("user", "A1"), msg("assistant", "ans:A1")}
+	a2 := append(append([]map[string]any{}, a1...), msg("user", "A2"), msg("assistant", "ans:A2"))
+	ask(a1[0])
+	ask(append(a1, msg("user", "A2"))...)
+
+	// Session B forks from A1: B1 -> B2 -> rewinds to B1 -> B2_rw -> B3_rw
+	b1 := append(append([]map[string]any{}, a1...), msg("user", "B1"), msg("assistant", "ans:B1"))
+	b2 := append(append([]map[string]any{}, b1...), msg("user", "B2"), msg("assistant", "ans:B2"))
+	ask(append(a1, msg("user", "B1"))...)
+	ask(append(b1, msg("user", "B2"))...)
+	b2rw := append(append([]map[string]any{}, b1...), msg("user", "B2rw"), msg("assistant", "ans:B2rw"))
+	ask(append(b1, msg("user", "B2rw"))...)
+	ask(append(b2rw, msg("user", "B3rw"))...)
+
+	// Back to Session A (must still append directly to c_A), then A rewinds to A1 -> A2rw -> A3rw, then back to B (still c_fork_2)
+	ask(append(a2, msg("user", "A3"))...)
+	a2rw := append(append([]map[string]any{}, a1...), msg("user", "A2rw"), msg("assistant", "ans:A2rw"))
+	ask(append(a1, msg("user", "A2rw"))...)
+	ask(append(a2rw, msg("user", "A3rw"))...)
+	ask(append(b2rw, msg("user", "B3rw"), msg("assistant", "ans:B3rw"), msg("user", "B4rw"))...)
+	_ = b2
+
+	want := []string{
+		"send:c_A:A1",
+		"send:c_A:A2",
+		"branch:c_A@r_A1->c_fork_1",
+		"send:c_fork_1:B1",
+		"send:c_fork_1:B2",
+		"branch:c_fork_1@r_B1->c_fork_2",
+		"send:c_fork_2:B2rw",
+		"send:c_fork_2:B3rw",
+		"send:c_A:A3",
+		"branch:c_A@r_A1->c_fork_3",
+		"send:c_fork_3:A2rw",
+		"send:c_fork_3:A3rw",
+		"send:c_fork_2:B4rw",
+	}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("fork/rewind interleaving mismatch:\n got: %q\nwant: %q", events, want)
 	}
 }
 

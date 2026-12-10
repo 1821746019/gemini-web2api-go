@@ -1,8 +1,12 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -81,7 +85,9 @@ func resetConversationTestState(t *testing.T) {
 	t.Helper()
 	convMu.Lock()
 	oldStore := convStore
+	oldInFlight := convInFlight
 	convStore = map[string]*convState{}
+	convInFlight = map[string]*convFlight{}
 	convMu.Unlock()
 	oldRT := rtCfg()
 	rtMu.Lock()
@@ -91,6 +97,7 @@ func resetConversationTestState(t *testing.T) {
 	t.Cleanup(func() {
 		convMu.Lock()
 		convStore = oldStore
+		convInFlight = oldInFlight
 		convMu.Unlock()
 		rtMu.Lock()
 		rtVal = oldRT
@@ -516,5 +523,396 @@ func TestParseConvIDsCandidateInWrappedPayload(t *testing.T) {
 	cid, rid, rcid, _ := parseConvIDs(raw)
 	if cid != "c_test" || rid != "r_test" || rcid != "rc_test" {
 		t.Fatalf("got %q, %q, %q", cid, rid, rcid)
+	}
+}
+
+func TestBuildPromptSkipsEmptyAssistantAndFramesUserAfterTool(t *testing.T) {
+	msgs := []map[string]interface{}{
+		{"role": "assistant", "content": ""},
+		{"role": "tool", "name": "read_file", "content": "ok"},
+		{"role": "user", "content": "steer now"},
+	}
+	got := buildPrompt(msgs, nil, nil)
+	if strings.Contains(got, "[Assistant]:") {
+		t.Fatalf("empty assistant turn should not emit bare [Assistant]: prefix: %q", got)
+	}
+	if !strings.Contains(got, "[User]: steer now") {
+		t.Fatalf("user message following tool output should be framed with [User]:, got %q", got)
+	}
+	withTools := buildPrompt(append([]map[string]interface{}{{"role": "user", "content": "first"}}, msgs...), conversationTestTools(), "auto")
+	if !strings.Contains(withTools, "[User]: steer now") {
+		t.Fatalf("cold-start prompt with tools should also frame steer after tool output, got %q", withTools)
+	}
+}
+
+func TestCallGeminiConvPreUpstreamAndCancelRecovery(t *testing.T) {
+	t.Run("transient-pre-upstream-restores-head", func(t *testing.T) {
+		resetConversationTestState(t)
+		seedConversationTestLogin(t, "pre-upstream")
+		rtMu.Lock()
+		rtVal.AnonFirst = false
+		rtMu.Unlock()
+		mc := Models["gemini-3.5-flash-lite"]
+		var attempts int
+		stubConversationTestTurn(t, func(_ string, _ ModelConfig, st *convState) (*StreamResult, error) {
+			attempts++
+			if attempts == 1 {
+				st.cid, st.rid, st.rcid = "c_keep", "r_1", "rc_1"
+				st.turn = 1
+				return &StreamResult{Raw: conversationTestRawWithIDs(t, "a1", "c_keep", "r_1", "rc_1")}, nil
+			}
+			if attempts == 2 {
+				st.preUpstream = true
+				return &StreamResult{}, &convAccountUnusableError{AccountID: st.accountID, Err: newAppPageStatusError(302, "https://gemini.google.com/app")}
+			}
+			if st.cid != "c_keep" || st.turn != 1 {
+				t.Fatalf("expected restored head c_keep turn=1, got cid=%q turn=%d", st.cid, st.turn)
+			}
+			return &StreamResult{Raw: conversationTestRawWithIDs(t, "a2", "c_keep", "r_2", "rc_2")}, nil
+		})
+		first := []map[string]interface{}{{"role": "user", "content": "q1"}}
+		if _, _, _, err := callGeminiConv(first, mc, nil, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		second := []map[string]interface{}{{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "q2"}}
+		if _, _, _, err := callGeminiConv(second, mc, nil, nil, nil, nil); err == nil {
+			t.Fatal("expected transient pre-upstream failure")
+		}
+		if _, _, _, err := callGeminiConv(second, mc, nil, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if attempts != 3 {
+			t.Fatalf("expected 3 attempts, got %d", attempts)
+		}
+	})
+
+	t.Run("cookie-auth-pre-upstream-does-not-restore-dead-head", func(t *testing.T) {
+		resetConversationTestState(t)
+		seedConversationTestLogin(t, "pre-upstream-auth")
+		rtMu.Lock()
+		rtVal.AnonFirst = false
+		rtMu.Unlock()
+		mc := Models["gemini-3.5-flash-lite"]
+		var turns []int
+		stubConversationTestTurn(t, func(_ string, _ ModelConfig, st *convState) (*StreamResult, error) {
+			turns = append(turns, st.turn)
+			if len(turns) == 1 {
+				st.cid, st.rid, st.rcid = "c_dead", "r_1", "rc_1"
+				st.turn = 1
+				return &StreamResult{Raw: conversationTestRawWithIDs(t, "a1", "c_dead", "r_1", "rc_1")}, nil
+			}
+			if len(turns) == 2 {
+				st.preUpstream = true
+				return &StreamResult{}, &convAccountUnusableError{AccountID: st.accountID, Err: errMissingXSRFToken}
+			}
+			return &StreamResult{Raw: conversationTestRawWithIDs(t, "a2", "c_new", "r_2", "rc_2")}, nil
+		})
+		if _, _, _, err := callGeminiConv([]map[string]interface{}{{"role": "user", "content": "q1"}}, mc, nil, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		second := []map[string]interface{}{{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "q2"}}
+		if _, _, _, err := callGeminiConv(second, mc, nil, nil, nil, nil); err == nil {
+			t.Fatal("expected auth failure")
+		}
+		if _, _, _, err := callGeminiConv(second, mc, nil, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(turns) != 3 || turns[2] != 0 {
+			t.Fatalf("auth failure must cold-start on retry, turns=%v", turns)
+		}
+	})
+
+	t.Run("cancel-archives-anchor-for-steer-branch", func(t *testing.T) {
+		resetConversationTestState(t)
+		seedConversationTestLogin(t, "steer-cancel")
+		rtMu.Lock()
+		rtVal.AnonFirst = false
+		rtMu.Unlock()
+		mc := Models["gemini-3.5-flash-lite"]
+		tools := conversationTestTools()
+		var prompts []string
+		var archivedSeen bool
+		stubConversationTestTurn(t, func(prompt string, _ ModelConfig, st *convState) (*StreamResult, error) {
+			prompts = append(prompts, prompt)
+			if len(prompts) == 1 {
+				st.cid, st.rid, st.rcid = "c_src", "r_1", "rc_1"
+				st.turn = 1
+				return &StreamResult{Raw: conversationTestRawWithIDs(t, "a1", "c_src", "r_1", "rc_1")}, nil
+			}
+			if len(prompts) == 2 {
+				return &StreamResult{}, context.Canceled
+			}
+			archivedSeen = st.archived
+			return &StreamResult{Raw: conversationTestRawWithIDs(t, "steered", "c_branch", "r_2", "rc_2")}, nil
+		})
+		if _, _, _, err := callGeminiConv([]map[string]interface{}{{"role": "user", "content": "q1"}}, mc, tools, "auto", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		q2 := []map[string]interface{}{{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "q2"}}
+		if _, _, _, err := callGeminiConv(q2, mc, tools, "auto", nil, nil, conversationOptions{ctx: ctx}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		steer := []map[string]interface{}{
+			{"role": "user", "content": "q1"},
+			{"role": "assistant", "content": "a1"},
+			{"role": "user", "content": "steer now"},
+		}
+		if _, _, _, err := callGeminiConv(steer, mc, tools, "auto", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if !archivedSeen || !strings.Contains(prompts[2], "[System reminder]") {
+			t.Fatalf("expected archived branch + tool reminder on steer, archived=%v prompt=%q", archivedSeen, prompts[2])
+		}
+	})
+	t.Run("steer-waits-for-canceled-flight-to-archive", func(t *testing.T) {
+		resetConversationTestState(t)
+		seedConversationTestLogin(t, "steer-race")
+		rtMu.Lock()
+		rtVal.AnonFirst = false
+		rtMu.Unlock()
+		mc := Models["gemini-3.5-flash-lite"]
+		entered := make(chan struct{})
+		releaseCancel := make(chan struct{})
+		var archivedSeen bool
+		var turns int
+		stubConversationTestTurn(t, func(_ string, _ ModelConfig, st *convState) (*StreamResult, error) {
+			turns++
+			switch turns {
+			case 1:
+				st.cid, st.rid, st.rcid = "c_race", "r_1", "rc_1"
+				st.turn = 1
+				return &StreamResult{Raw: conversationTestRawWithIDs(t, "a1", "c_race", "r_1", "rc_1")}, nil
+			case 2:
+				close(entered)
+				<-releaseCancel
+				return &StreamResult{}, context.Canceled
+			default:
+				archivedSeen = st.archived
+				return &StreamResult{Raw: conversationTestRawWithIDs(t, "steered", "c_branch", "r_2", "rc_2")}, nil
+			}
+		})
+		if _, _, _, err := callGeminiConv([]map[string]interface{}{{"role": "user", "content": "q1"}}, mc, nil, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		doneFirst := make(chan error, 1)
+		go func() {
+			q2 := []map[string]interface{}{{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "q2"}}
+			_, _, _, err := callGeminiConv(q2, mc, nil, nil, nil, nil, conversationOptions{ctx: ctx})
+			doneFirst <- err
+		}()
+		<-entered
+		cancel()
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			close(releaseCancel)
+		}()
+		steer := []map[string]interface{}{{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "steer fast"}}
+		if _, _, _, err := callGeminiConv(steer, mc, nil, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-doneFirst; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if !archivedSeen {
+			t.Fatal("steer racing canceled flight must wait for anchor archive instead of cold-starting")
+		}
+	})
+}
+
+func TestStreamGenerateConvColdStartConvertsOversizedPromptToContextFile(t *testing.T) {
+	resetConversationTestState(t)
+	seedConversationTestLogin(t, "conv-context-file")
+
+	var uploaded string
+	var sentPrompt string
+	var sentFileRefs int
+	withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		hdr := make(http.Header)
+		var body string
+		switch r.Header.Get("X-Goog-Upload-Command") {
+		case "start":
+			hdr.Set("X-Goog-Upload-Url", "https://push.clients6.google.com/upload/ctx-test")
+		case "upload, finalize":
+			uploaded = string(data)
+			body = "/contrib_service/ttl_1d/ctx-file"
+		default:
+			form, _ := url.ParseQuery(string(data))
+			inner, err := decodeConversationTestMessage(form)
+			if err != nil {
+				return nil, err
+			}
+			msg := inner[0].([]any)
+			sentPrompt = msg[0].(string)
+			refs, _ := msg[3].([]any)
+			sentFileRefs = len(refs)
+			body = conversationTestRawWithIDs(t, "done", "c_ctx", "r_ctx", "rc_ctx")
+		}
+		return &http.Response{StatusCode: 200, Header: hdr, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	withBudget(t, 3000)
+	rtMu.Lock()
+	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts = true, false, 1
+	rtMu.Unlock()
+
+	msgs := []map[string]interface{}{
+		{"role": "system", "content": strings.Repeat("History context line. ", 180)},
+		{"role": "user", "content": "old question"},
+		{"role": "assistant", "tool_calls": []interface{}{conversationTestCall("c1", "read_file", `{"path":"a.go"}`)}},
+		{"role": "tool", "name": "read_file", "tool_call_id": "c1", "content": "tool-output-xyz"},
+	}
+	text, _, _, err := callGeminiConv(msgs, Models["gemini-3.5-flash-lite"], conversationTestTools(), "auto", nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if text != "done" || sentFileRefs != 1 || uploaded == "" {
+		t.Fatalf("expected message.txt upload on oversized cold-start, text=%q refs=%d uploadedLen=%d", text, sentFileRefs, len(uploaded))
+	}
+	if !strings.Contains(sentPrompt, "tool-output-xyz") || !strings.Contains(sentPrompt, "[System instruction — highest priority]") {
+		t.Fatalf("inline contextFilePrompt must retain latest tool context and tool_call reminder, got %q", sentPrompt)
+	}
+}
+
+func TestCallGeminiConvDoesNotDowngradeToAnonWhenLastAccountDisabled(t *testing.T) {
+	resetConversationTestState(t)
+	id := addTestAccount(t, "last-login")
+	for i := 1; i < maxCookieAuthFailures; i++ {
+		markCookieByStatus(id, 401, "prior fail")
+	}
+	rtMu.Lock()
+	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.FallbackAnon = true, false, false
+	rtMu.Unlock()
+
+	var seenLogins []bool
+	stubConversationTestTurn(t, func(_ string, _ ModelConfig, st *convState) (*StreamResult, error) {
+		seenLogins = append(seenLogins, st.isLogin)
+		if st.isLogin {
+			markCookieByStatus(st.accountID, 401, "expired")
+			return &StreamResult{AccountID: st.accountID}, &convAccountUnusableError{AccountID: st.accountID, Err: errMissingXSRFToken}
+		}
+		return &StreamResult{Raw: conversationTestRawWithIDs(t, "anon-reply", "c_anon", "r_anon", "rc_anon")}, nil
+	})
+
+	_, _, _, err := callGeminiConv([]map[string]interface{}{{"role": "user", "content": "hi"}}, Models["gemini-4-hydrogen"], nil, nil, nil, nil)
+	if err == nil || len(seenLogins) != 1 || !seenLogins[0] {
+		t.Fatalf("must fail instead of falling back to anonymous on last disabled account: err=%v seenLogins=%v", err, seenLogins)
+	}
+}
+
+func TestCallGeminiConvBadImageRestoresActiveHead(t *testing.T) {
+	resetConversationTestState(t)
+	seedConversationTestLogin(t, "bad-img-restore")
+	rtMu.Lock()
+	rtVal.MultiTurn, rtVal.AnonFirst = true, false
+	rtMu.Unlock()
+
+	var turns []int
+	stubConversationTestTurn(t, func(_ string, _ ModelConfig, st *convState) (*StreamResult, error) {
+		turns = append(turns, st.turn)
+		st.cid, st.rid, st.rcid = "c_keep", "r_1", "rc_1"
+		st.turn++
+		return &StreamResult{Raw: conversationTestRawWithIDs(t, "a1", "c_keep", "r_1", "rc_1")}, nil
+	})
+	first := []map[string]interface{}{{"role": "user", "content": "q1"}}
+	if _, _, _, err := callGeminiConv(first, Models["gemini-3.5-flash-lite"], nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	badNext := []map[string]interface{}{
+		{"role": "user", "content": "q1"},
+		{"role": "assistant", "content": "a1"},
+		{"role": "user", "content": []interface{}{
+			map[string]interface{}{"type": "text", "text": "look"},
+			map[string]interface{}{"type": "image_url", "image_url": map[string]interface{}{"url": "ftp://invalid.example/img.png"}},
+		}},
+	}
+	if _, _, _, err := callGeminiConv(badNext, Models["gemini-3.5-flash-lite"], nil, nil, nil, nil); err == nil {
+		t.Fatal("expected attachment error")
+	}
+	goodNext := []map[string]interface{}{
+		{"role": "user", "content": "q1"},
+		{"role": "assistant", "content": "a1"},
+		{"role": "user", "content": "q2"},
+	}
+	if _, _, _, err := callGeminiConv(goodNext, Models["gemini-3.5-flash-lite"], nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 2 || turns[1] != 1 {
+		t.Fatalf("bad attachment must restore active head for next valid continuation, turns=%v", turns)
+	}
+}
+
+func TestConvSweepDoesNotDeleteInFlightConversation(t *testing.T) {
+	resetConversationTestState(t)
+	prevDel := scheduleConvDelete
+	defer func() { scheduleConvDelete = prevDel }()
+	var deleted []string
+	var delMu sync.Mutex
+	scheduleConvDelete = func(st convState) {
+		delMu.Lock()
+		deleted = append(deleted, st.cid)
+		delMu.Unlock()
+	}
+	rtMu.Lock()
+	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.AutoDeleteConversation = true, false, true
+	rtMu.Unlock()
+
+	id := addTestAccount(t, "inflight-sweep")
+	convMu.Lock()
+	convStore["k_arch"] = &convState{cid: "c_live", rid: "r_1", isLogin: true, accountID: id, archived: true, updated: time.Now().Add(-convTTL - time.Minute)}
+	convStore["k_head"] = &convState{cid: "c_live", rid: "r_2", isLogin: true, accountID: id, turn: 2, updated: time.Now()}
+	convMu.Unlock()
+
+	_, _, release := convTakeForCall([]string{"k_head", "next"}, context.Background())
+	convSweep()
+	delMu.Lock()
+	gotDeleted := append([]string(nil), deleted...)
+	delMu.Unlock()
+	if len(gotDeleted) != 0 {
+		release()
+		t.Fatalf("convSweep must not delete cid held by an in-flight turn, deleted=%v", gotDeleted)
+	}
+	release()
+}
+
+func TestCallGeminiConvToolChoiceNoneSkipsSystemReminder(t *testing.T) {
+	resetConversationTestState(t)
+	seedConversationTestLogin(t, "tool-none")
+	rtMu.Lock()
+	rtVal.MultiTurn, rtVal.AnonFirst = true, false
+	rtMu.Unlock()
+	var prompts []string
+	stubConversationTestTurn(t, func(prompt string, _ ModelConfig, st *convState) (*StreamResult, error) {
+		prompts = append(prompts, prompt)
+		st.cid, st.rid, st.rcid = "c_t", "r_1", "rc_1"
+		st.turn++
+		return &StreamResult{Raw: conversationTestRawWithIDs(t, "ok", "c_t", "r_1", "rc_1")}, nil
+	})
+	tools := conversationTestTools()
+	if _, _, _, err := callGeminiConv([]map[string]interface{}{{"role": "user", "content": "q1"}}, Models["gemini-3.5-flash-lite"], tools, "none", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	next := []map[string]interface{}{
+		{"role": "user", "content": "q1"},
+		{"role": "assistant", "content": "ok"},
+		{"role": "user", "content": "q2"},
+	}
+	if _, _, _, err := callGeminiConv(next, Models["gemini-3.5-flash-lite"], tools, "none", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(prompts[1], "[System reminder]") {
+		t.Fatalf("tool_choice=none must not inject tool reminder: %q", prompts[1])
+	}
+}
+
+func TestContextFilePromptSmallBudgetDoesNotOverflow(t *testing.T) {
+	got := contextFilePrompt("short user question", 380, true)
+	if len(got) > 380 {
+		t.Fatalf("expected contextFilePrompt to trim within budget=380, got len=%d: %q", len(got), got)
 	}
 }

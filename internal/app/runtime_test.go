@@ -21,3 +21,24 @@ func TestRequestTimeoutBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestThoughtsTokenMultiplierBounds(t *testing.T) {
+	saved := cfg
+	t.Cleanup(func() { cfg = saved; initRuntimeConfig() })
+	cfg = defaultConfig()
+	cfg.DBPath = saved.DBPath
+	initRuntimeConfig()
+	if got := rtCfg().ThoughtsTokenMultiplier; got != 10 {
+		t.Fatalf("default ThoughtsTokenMultiplier=%d, want 10", got)
+	}
+	for _, tc := range []struct {
+		v  int
+		ok bool
+	}{{0, false}, {1, true}, {10, true}, {100, true}, {101, false}} {
+		c := rtCfg()
+		c.ThoughtsTokenMultiplier = tc.v
+		if err := validateRuntimeConfig(c); (err == nil) != tc.ok {
+			t.Errorf("thoughts_token_multiplier=%d: err=%v, want ok=%v", tc.v, err, tc.ok)
+		}
+	}
+}

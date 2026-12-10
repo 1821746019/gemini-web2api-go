@@ -765,7 +765,8 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 	// prompt 超长时转成文本附件。要等挑完号和出口才能做：上传要 cookie，
 	// 而且必须走跟正式请求同一个出口。
 	budget := rtCfg().MaxPromptBytes
-	if p, f, used, ferr := prepareContextFile(prompt, latest, budget, cookieStr, authUser, proxyURL); ferr != nil {
+	withTools := strings.Contains(prompt, toolFormatReminder)
+	if p, f, used, ferr := prepareContextFile(prompt, latest, budget, cookieStr, authUser, proxyURL, withTools); ferr != nil {
 		return attrib(ferr)
 	} else if used {
 		prompt = p
@@ -1184,11 +1185,40 @@ func setAuthUserHeaders(h map[string]string, authuser int) {
 // 实测号活一两小时就失效 —— 所以这些必须收下来并写回账号。
 func doGeminiRequest(endpoint, body string, headers map[string]string, proxyURL string,
 	onLine func(string) error) (int, []byte, int64, []string, error) {
+	return doGeminiRequestCtx(context.Background(), endpoint, body, headers, proxyURL, onLine)
+}
+
+func doGeminiRequestCtx(ctx context.Context, endpoint, body string, headers map[string]string, proxyURL string,
+	onLine func(string) error) (int, []byte, int64, []string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, nil, 0, nil, err
+	}
 	sendAt := time.Now()
 	idle := time.Duration(rtCfg().StreamIdleTimeoutSec) * time.Second
+	readWithCtx := func(rc io.ReadCloser) ([]byte, int64, error) {
+		done := make(chan struct{})
+		defer close(done)
+		if ctx.Done() != nil {
+			go func() {
+				select {
+				case <-ctx.Done():
+					_ = rc.Close()
+				case <-done:
+				}
+			}()
+		}
+		raw, ttfb, err := readBodyWithIdle(rc, onLine, sendAt, idle)
+		if ctx.Err() != nil {
+			return raw, ttfb, ctx.Err()
+		}
+		return raw, ttfb, err
+	}
 	if proxyURL != "" {
 		// 走 stdlib 的 http.ProxyURL，已知能过 socks5/socks5h。
-		req, err := http.NewRequest("POST", endpoint, strings.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(body))
 		if err != nil {
 			return 0, nil, 0, nil, err
 		}
@@ -1202,7 +1232,7 @@ func doGeminiRequest(endpoint, body string, headers map[string]string, proxyURL 
 			return 0, nil, 0, nil, err
 		}
 		defer resp.Body.Close()
-		raw, ttfb, err := readBodyWithIdle(resp.Body, onLine, sendAt, idle)
+		raw, ttfb, err := readWithCtx(resp.Body)
 		if err != nil {
 			return resp.StatusCode, nil, ttfb, resp.Header.Values("Set-Cookie"), err
 		}
@@ -1210,7 +1240,7 @@ func doGeminiRequest(endpoint, body string, headers map[string]string, proxyURL 
 	}
 
 	// 直连 → tls-client，保留 chrome146 TLS/HTTP2 真指纹
-	req, err := fhttp.NewRequest("POST", endpoint, strings.NewReader(body))
+	req, err := fhttp.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(body))
 	if err != nil {
 		return 0, nil, 0, nil, err
 	}
@@ -1224,7 +1254,7 @@ func doGeminiRequest(endpoint, body string, headers map[string]string, proxyURL 
 		return 0, nil, 0, nil, err
 	}
 	defer resp.Body.Close()
-	raw, ttfb, err := readBodyWithIdle(resp.Body, onLine, sendAt, idle)
+	raw, ttfb, err := readWithCtx(resp.Body)
 	if err != nil {
 		return resp.StatusCode, nil, ttfb, resp.Header.Values("Set-Cookie"), err
 	}

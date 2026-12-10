@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -31,8 +32,19 @@ type convState struct {
 	proxyID               int64
 	proxyURL              string
 	updated               time.Time
-	archived              bool // a confirmed older reply; use BranchConversation, never append to it directly
-	branched              bool // cloned via KDNZr; Hydrogen/Auto must omit inner[49]=40 to keep copied history
+	archived     bool            // a confirmed older reply; use BranchConversation, never append to it directly
+	branched     bool            // cloned via KDNZr; must omit inner[49]=40 to keep copied history
+	reqCtx       context.Context // transient per-request cancellation context; never persisted in convStore
+	reqLatest    string          // transient per-request latest turn text for prepareContextFile
+	reqHasTools  bool            // transient per-request flag to preserve tool instructions in contextFilePrompt
+	preUpstream  bool            // transient flag: true if streamGenerateConv failed before sending StreamGenerate
+	reqDeleted   bool            // transient flag: true if maybeAutoDeleteConv already scheduled deletion
+}
+
+type convFlight struct {
+	cid  string
+	ctx  context.Context
+	done chan struct{}
 }
 
 const (
@@ -42,14 +54,24 @@ const (
 )
 
 var (
-	convMu    sync.Mutex
-	convStore = map[string]*convState{}
+	convMu       sync.Mutex
+	convStore    = map[string]*convState{}
+	convInFlight = map[string]*convFlight{}
 )
 
 // convTake consumes an active head before generation. Confirmed old web turns
 // are immutable; each request must branch to a different upstream chat.
 func convTake(keys []string) (*convState, int) {
 	convMu.Lock()
+	found, foundIdx, orphans := convTakeLocked(keys)
+	convMu.Unlock()
+	for _, st := range orphans {
+		maybeAutoDeleteConv(st)
+	}
+	return found, foundIdx
+}
+
+func convTakeLocked(keys []string) (*convState, int, []*convState) {
 	var expired []*convState
 	var found *convState
 	foundIdx := 0
@@ -70,12 +92,73 @@ func convTake(keys []string) (*convState, int) {
 		found, foundIdx = &cp, i+1
 		break
 	}
-	orphans := filterOrphanConvsLocked(expired)
+	return found, foundIdx, filterOrphanConvsLocked(expired)
+}
+
+// convTakeForCall takes a prefix match and registers an in-flight guard for active heads.
+// If the matching active head was just taken by a request whose ctx is already canceled
+// (e.g. client steer racing ahead of socket teardown), wait briefly for it to archive/restore.
+func convTakeForCall(keys []string, ctx context.Context) (*convState, int, func()) {
+	waitAndRetry := func() (*convFlight, bool) {
+		for i := len(keys) - 2; i >= 0; i-- {
+			if f := convInFlight[keys[i]]; f != nil && f.ctx != nil && f.ctx.Err() != nil {
+				return f, true
+			}
+		}
+		return nil, false
+	}
+
+	convMu.Lock()
+	found, foundIdx, orphans := convTakeLocked(keys)
+	if found == nil {
+		if f, ok := waitAndRetry(); ok {
+			convMu.Unlock()
+			for _, st := range orphans {
+				maybeAutoDeleteConv(st)
+			}
+			orphans = nil
+			timer := time.NewTimer(250 * time.Millisecond)
+			if ctx != nil && ctx.Done() != nil {
+				select {
+				case <-f.done:
+				case <-ctx.Done():
+				case <-timer.C:
+				}
+			} else {
+				select {
+				case <-f.done:
+				case <-timer.C:
+				}
+			}
+			timer.Stop()
+			convMu.Lock()
+			found, foundIdx, orphans = convTakeLocked(keys)
+		}
+	}
+	var release func()
+	if found != nil && !found.archived && foundIdx > 0 {
+		key := keys[foundIdx-1]
+		flight := &convFlight{cid: found.cid, ctx: ctx, done: make(chan struct{})}
+		convInFlight[key] = flight
+		var once sync.Once
+		release = func() {
+			once.Do(func() {
+				convMu.Lock()
+				if convInFlight[key] == flight {
+					delete(convInFlight, key)
+				}
+				convMu.Unlock()
+				close(flight.done)
+			})
+		}
+	} else {
+		release = func() {}
+	}
 	convMu.Unlock()
 	for _, st := range orphans {
 		maybeAutoDeleteConv(st)
 	}
-	return found, foundIdx
+	return found, foundIdx, release
 }
 
 // convPut 存一路会话，超量就按最旧的淘汰一批。
@@ -91,6 +174,7 @@ func convPut(key string, st *convState) {
 		}
 	}
 	snapshot := *st
+	clearConvTransient(&snapshot)
 	snapshot.updated = time.Now()
 	convStore[key] = &snapshot
 	var evicted []*convState
@@ -121,14 +205,62 @@ func convPut(key string, st *convState) {
 	}
 }
 
+func clearConvTransient(st *convState) {
+	st.reqCtx = nil
+	st.reqLatest = ""
+	st.reqHasTools = false
+	st.preUpstream = false
+	st.reqDeleted = false
+}
+
+// convRestoreIfAbsent restores an active head if a pre-upstream failure prevented
+// StreamGenerate from ever being sent and no newer entry replaced the key.
+func convRestoreIfAbsent(key string, st *convState) {
+	if key == "" || st == nil {
+		return
+	}
+	convMu.Lock()
+	defer convMu.Unlock()
+	if _, ok := convStore[key]; ok {
+		return
+	}
+	snapshot := *st
+	clearConvTransient(&snapshot)
+	snapshot.updated = time.Now()
+	convStore[key] = &snapshot
+}
+
+func sleepWithCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx == nil || ctx.Err() == nil
+	}
+	if ctx == nil {
+		time.Sleep(d)
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 func filterOrphanConvsLocked(removed []*convState) []*convState {
 	if len(removed) == 0 {
 		return nil
 	}
-	liveCIDs := make(map[string]bool, len(convStore))
+	liveCIDs := make(map[string]bool, len(convStore)+len(convInFlight))
 	for _, v := range convStore {
 		if v.cid != "" {
 			liveCIDs[v.cid] = true
+		}
+	}
+	for _, f := range convInFlight {
+		if f != nil && f.cid != "" {
+			liveCIDs[f.cid] = true
 		}
 	}
 	seen := map[string]bool{}
@@ -165,10 +297,23 @@ func convSweep() {
 var scheduleConvDelete = deleteConvAsync
 
 func maybeAutoDeleteConv(st *convState) {
-	if st == nil || !rtCfg().AutoDeleteConversation || !st.isLogin || !webConversationID.MatchString(st.cid) {
+	if st == nil || st.reqDeleted || !rtCfg().AutoDeleteConversation || !st.isLogin || !webConversationID.MatchString(st.cid) {
 		return
 	}
+	st.reqDeleted = true
 	scheduleConvDelete(*st)
+}
+
+func maybeAutoDeleteOrphanConv(st *convState) {
+	if st == nil || st.reqDeleted || st.cid == "" {
+		return
+	}
+	convMu.Lock()
+	orphans := filterOrphanConvsLocked([]*convState{st})
+	convMu.Unlock()
+	for _, orphan := range orphans {
+		maybeAutoDeleteConv(orphan)
+	}
 }
 
 func deleteConvAsync(st convState) {
@@ -381,6 +526,12 @@ func convXSRF(conv *convState, proxyURL string) (string, error) {
 // cid/rid/rcid/tok26 和 turn+1，供下一轮续接。
 func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending []pendingUpload,
 	onDelta, onReasoning func(string)) (*StreamResult, error) {
+	conv.preUpstream = true
+	if conv.reqCtx != nil {
+		if err := conv.reqCtx.Err(); err != nil {
+			return &StreamResult{}, err
+		}
+	}
 	p, slotOK, slotErr := acquireSlot(conv.proxyID)
 	if !slotOK {
 		return &StreamResult{}, slotErr
@@ -435,7 +586,28 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 	}
 	files, err := uploadAttachments(pending, conv.cookie, conv.authuser, proxyURL)
 	if err != nil {
+		if branched {
+			maybeAutoDeleteConv(conv)
+		}
 		return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, err
+	}
+	budget := rtCfg().MaxPromptBytes
+	if ctxPrompt, ctxFiles, used, ferr := prepareContextFile(prompt, conv.reqLatest, budget, conv.cookie, conv.authuser, proxyURL, conv.reqHasTools); ferr != nil {
+		if branched {
+			maybeAutoDeleteConv(conv)
+		}
+		return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, ferr
+	} else if used {
+		prompt = ctxPrompt
+		files = append(files, ctxFiles...)
+	}
+	if budget > 0 && len(prompt) > budget {
+		if branched {
+			maybeAutoDeleteConv(conv)
+		}
+		return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, &PromptTooLongError{
+			Bytes: len(prompt), Budget: budget, HasCookie: conv.cookie != "" && conv.isLogin,
+		}
 	}
 	inner := make([]interface{}, innerSlots)
 	inner[0] = webMessage(prompt, files)
@@ -473,9 +645,9 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 	}
 	applyNoHangSlots(inner, mc.Mode, conv.isLogin,
 		conv.isLogin && paidAccount(conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser), tw)
-	// KDNZr 网页分支在付费 Hydrogen / Auto（mode 1 / 6）上带 inner[49]=40 会丢失已复制历史，
-	// 去掉后可正常读取分支上下文；4 Neon（mode 3）依赖 inner[49]=40 否则报错，故保留。
-	if (branched || conv.branched) && (mc.Mode == 1 || mc.Mode == 6) {
+	// KDNZr 网页分支带上 inner[49]=40 会丢失已复制历史（4 Hydrogen / Auto / 4 Neon 实测均如此）；
+	// 非专用媒体工具模型在分支及其后续续接中去掉 inner[49] 即可保留分支上下文。
+	if (branched || conv.branched) && mc.Tool == 0 {
 		inner[49] = nil
 	}
 
@@ -536,13 +708,29 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 		}
 	}
 
+	ctx := conv.reqCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	attempts := rtCfg().RetryAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
 	t0 := time.Now()
 	var lastErr error
-	for attempt := 0; attempt < rtCfg().RetryAttempts; attempt++ {
-		statusCode, raw, ttfb, setCookie, err := doGeminiRequest(endpoint, body, geminiHeaders, proxyURL, lineCB)
+	for attempt := 0; attempt < attempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			lastErr = err
+			break
+		}
+		conv.preUpstream = false
+		statusCode, raw, ttfb, setCookie, err := doGeminiRequestCtx(ctx, endpoint, body, geminiHeaders, proxyURL, lineCB)
 		if len(setCookie) > 0 && conv.cookie != "" {
 			if merged := mergeSetCookie(conv.cookie, setCookie); merged != conv.cookie {
 				conv.cookie = merged
+				if conv.isLogin && conv.accountID > 0 {
+					updateAccountCookie(conv.accountID, merged)
+				}
 			}
 		}
 		// 降级：同一个号重试还是降级，直接交给上层（见 gemini.go 同一处）。
@@ -560,6 +748,10 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 			} else {
 				lastErr = fmt.Errorf("upstream HTTP %d: %s", statusCode, truncate(string(raw), 160))
 			}
+			if ctx.Err() != nil {
+				lastErr = ctx.Err()
+				break
+			}
 			// 出错话术跟出口无关，不记进代理健康度
 			if pickedOK && !errors.Is(err, errUpstreamFailureReply) {
 				recordProxyResult(p.ID, false, lastErr.Error())
@@ -571,11 +763,14 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 				logf("上游超时，retry_on_timeout 关着，不再重试: %v", err)
 				break
 			}
-			if attempt < rtCfg().RetryAttempts-1 {
+			if attempt < attempts-1 {
 				if errors.Is(err, errUpstreamFailureReply) {
-					logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, err)
+					logf("retry %d/%d: %v", attempt+1, attempts, err)
 				}
-				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
+				if !sleepWithCtx(ctx, time.Duration(rtCfg().RetryDelaySec)*time.Second) {
+					lastErr = ctx.Err()
+					break
+				}
 			}
 			continue
 		}
@@ -585,9 +780,12 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 			if tracker.emitted != "" || rtracker.emitted != "" {
 				break
 			}
-			if attempt < rtCfg().RetryAttempts-1 {
-				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, lastErr)
-				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
+			if attempt < attempts-1 {
+				logf("retry %d/%d: %v", attempt+1, attempts, lastErr)
+				if !sleepWithCtx(ctx, time.Duration(rtCfg().RetryDelaySec)*time.Second) {
+					lastErr = ctx.Err()
+					break
+				}
 			}
 			continue
 		}
@@ -646,13 +844,18 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	}
 	scope := convScopeKey(mc, tools, toolChoice, opt.requestScope)
 	prefixKeys := convPrefixKeys(messages, scope, opt.normalizeToolIDs)
-	conv, prefixLen := convTake(prefixKeys)
+	conv, prefixLen, releaseFlight := convTakeForCall(prefixKeys, opt.ctx)
+	defer releaseFlight()
 	if conv != nil && !conv.isLogin && containsConversationImage(messages[prefixLen:]) {
+		releaseFlight()
 		conv, prefixLen = nil, 0
 	}
 	fresh := conv == nil
 	pending, err := collectImages(messages[prefixLen:], "")
 	if err != nil {
+		if !fresh && !conv.archived {
+			convRestoreIfAbsent(prefixKeys[prefixLen-1], conv)
+		}
 		return "", nil, nil, &attachmentInputError{err}
 	}
 
@@ -660,15 +863,22 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	if !fresh {
 		parent = *conv
 	}
-	var prompt string
+	var prompt, latest string
+	hasTools := hasToolsForPrompt(tools, toolChoice)
 	if fresh {
 		// 首轮带上 tools 指令：模型要靠它知道怎么吐 tool_call 围栏，续接轮不再重发
 		//（指令已在服务端首轮历史里）。
 		prompt, _ = messagesToPrompt(messages, tools, toolChoice)
+		latest = latestContextForFile(messages, rtCfg().MaxPromptBytes)
 		logf("[conv] 新会话，首轮发 %d 字节（tools=%d）", len(prompt), len(tools))
 	} else {
-		prompt = buildPrompt(messages[prefixLen:], nil, nil)
-		logf("[conv] 续接命中 turn=%d，只发 %d 字节（新增 %d 条消息，历史留服务端）", conv.turn, len(prompt), len(messages)-prefixLen)
+		delta := messages[prefixLen:]
+		prompt = buildPrompt(delta, nil, nil)
+		latest = latestContextForFile(delta, rtCfg().MaxPromptBytes)
+		if hasTools && (conv.archived || deltaContainsUserMessage(delta)) {
+			prompt += "\n\n[System reminder]: If you need a tool, reply with ONE ```tool_call``` block and nothing else. Never output [Tool result for ...] or [Assistant]: lines."
+		}
+		logf("[conv] 续接命中 turn=%d，只发 %d 字节（新增 %d 条消息，历史留服务端）", conv.turn, len(prompt), len(delta))
 	}
 
 	// strict_model 换号只对新会话做：续接的会话绑死在原来的号上，降级了只记冷却、
@@ -696,7 +906,14 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 					}
 					return "", nil, &StreamResult{}, perr
 				}
-				if a != nil {
+				if a == nil {
+					if try > 0 && (!rtCfg().FallbackAnon || modelNeedsLogin(mc)) {
+						break
+					}
+					if modelNeedsLogin(mc) {
+						return "", nil, &StreamResult{}, fmt.Errorf("%s requires a signed-in Google account cookie", mc.Upstream)
+					}
+				} else {
 					conv.cookie = a.Cookie
 					conv.sapisid = extractSAPISID(a.Cookie)
 					conv.isLogin = true
@@ -709,7 +926,13 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		if len(pending) > 0 && !conv.isLogin {
 			return "", nil, nil, &attachmentInputError{errors.New("image input needs an available Google account cookie")}
 		}
+		conv.reqCtx = opt.ctx
+		conv.reqLatest = latest
+		conv.reqHasTools = hasTools
 		res, err = runConversationTurn(prompt, mc, conv, pending, onDelta, onReasoning)
+		conv.reqCtx = nil
+		conv.reqLatest = ""
+		conv.reqHasTools = false
 		// 新会话的号取不到 XSRF（convXSRF 里已记过失败）：排除它，换下一个号。
 		var unusable *convAccountUnusableError
 		if fresh && errors.As(err, &unusable) && unusable.AccountID > 0 {
@@ -721,8 +944,31 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		}
 	}
 	if err != nil {
+		if !fresh && !parent.archived {
+			if conv != nil && conv.preUpstream {
+				var unusable *convAccountUnusableError
+				if !(errors.As(err, &unusable) && xsrfErrBlamesCookie(unusable.Err)) {
+					if conv.cid == parent.cid && conv.cookie != "" {
+						parent.cookie = conv.cookie
+						parent.sapisid = conv.sapisid
+					}
+					convRestoreIfAbsent(prefixKeys[prefixLen-1], &parent)
+					return "", nil, res, err
+				}
+			} else if (errors.Is(err, context.Canceled) || (opt.ctx != nil && errors.Is(opt.ctx.Err(), context.Canceled))) &&
+				parent.isLogin && webConversationID.MatchString(parent.cid) && strings.HasPrefix(parent.rid, "r_") {
+				// On client cancellation after hitting upstream (e.g. steering mid-flight),
+				// preserve the pre-turn state as an archived branch anchor so the immediate
+				// follow-up can branch cleanly via KDNZr without racing on parent.cid.
+				parent.archived = true
+				convPut(prefixKeys[prefixLen-1], &parent)
+				return "", nil, res, err
+			}
+		}
 		// The old head was consumed before generation; an ambiguous failure must
-		// not restore it because the upstream may already have advanced.
+		// not restore it as an active head because the upstream may already have advanced.
+		releaseFlight()
+		maybeAutoDeleteOrphanConv(conv)
 		return "", nil, res, err
 	}
 	text := extractResponseText(res.Raw)
@@ -736,9 +982,13 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		text = appendArtifactMarkdown(text, res.Artifacts)
 	}
 	if text == "" && len(toolCalls) == 0 && dropped != "" {
+		releaseFlight()
+		maybeAutoDeleteOrphanConv(conv)
 		return "", nil, res, fmt.Errorf("upstream reply had only an unparseable tool_call block (%s; raw %d bytes)", dropped, len(res.Raw))
 	}
 	if text == "" && len(toolCalls) == 0 {
+		releaseFlight()
+		maybeAutoDeleteOrphanConv(conv)
 		return "", nil, res, fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(res.Raw))
 	}
 	// Keep an old turn only after we confirmed the upstream moved past it.
@@ -754,6 +1004,16 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		convPut(keys[len(keys)-1], conv)
 	}
 	return text, toolCalls, res, nil
+}
+
+func deltaContainsUserMessage(delta []map[string]interface{}) bool {
+	for _, m := range delta {
+		role := getStr(m, "role")
+		if role == "user" || role == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // runConversationTurn is the upstream seam used by continuation regression tests.

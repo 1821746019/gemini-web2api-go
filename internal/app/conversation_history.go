@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 )
 
 type conversationOptions struct {
+	ctx              context.Context
 	requestScope     string
 	normalizeToolIDs bool // Gemini permits clients to omit call/result IDs.
 }

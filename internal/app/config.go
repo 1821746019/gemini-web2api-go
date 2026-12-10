@@ -79,6 +79,8 @@ type Config struct {
 	StreamIdleTimeoutSec int `json:"stream_idle_timeout_sec"`
 	// Cookie 后台保活间隔（分钟），0 = 关闭后台自动保活。默认 20。
 	RotateIntervalMin int `json:"rotate_interval_min"`
+	// Gemini 原生接口 usageMetadata 里思考摘要的 Token 放大倍率（网页端仅吐精简摘要）。默认 10。
+	ThoughtsTokenMultiplier int `json:"thoughts_token_multiplier"`
 }
 
 var (
@@ -125,9 +127,10 @@ func defaultConfig() Config {
 		ImageUpscale:           false,
 		WebChannel:             false,
 		FirefoxFingerprint:     false,
-		StrictModel:            false,
-		StrictModelCooldownMin: 300,
-		RotateIntervalMin:      20,
+		StrictModel:             false,
+		StrictModelCooldownMin:  300,
+		RotateIntervalMin:       20,
+		ThoughtsTokenMultiplier: 10,
 	}
 }
 

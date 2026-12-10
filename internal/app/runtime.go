@@ -89,6 +89,8 @@ type RuntimeConfig struct {
 	StreamIdleTimeoutSec int `json:"stream_idle_timeout_sec"`
 	// Cookie 后台保活间隔（分钟），0 = 关闭后台自动保活。默认 20。
 	RotateIntervalMin int `json:"rotate_interval_min"`
+	// Gemini 原生接口 usageMetadata 里思考摘要的 Token 放大倍率（网页端仅吐精简摘要）。默认 10。
+	ThoughtsTokenMultiplier int `json:"thoughts_token_multiplier"`
 }
 
 const runtimeConfigKey = "runtime_config"
@@ -131,9 +133,10 @@ func initRuntimeConfig() {
 		FirefoxFingerprint:     cfg.FirefoxFingerprint,
 		StrictModel:            cfg.StrictModel,
 		StrictModelCooldownMin: cfg.StrictModelCooldownMin,
-		StreamKeepaliveSec:     cfg.StreamKeepaliveSec,
-		StreamIdleTimeoutSec:   cfg.StreamIdleTimeoutSec,
-		RotateIntervalMin:      cfg.RotateIntervalMin,
+		StreamKeepaliveSec:      cfg.StreamKeepaliveSec,
+		StreamIdleTimeoutSec:    cfg.StreamIdleTimeoutSec,
+		RotateIntervalMin:       cfg.RotateIntervalMin,
+		ThoughtsTokenMultiplier: cfg.ThoughtsTokenMultiplier,
 	}
 	replaceRetiredDefault(&base)
 	if raw := kvGet(runtimeConfigKey); raw != "" {
@@ -197,6 +200,7 @@ func validateRuntimeConfig(c RuntimeConfig) error {
 		{"stream_keepalive_sec", c.StreamKeepaliveSec, 0, 300},
 		{"stream_idle_timeout_sec", c.StreamIdleTimeoutSec, 0, 600},
 		{"rotate_interval_min", c.RotateIntervalMin, 0, 1440},
+		{"thoughts_token_multiplier", c.ThoughtsTokenMultiplier, 1, 100},
 	} {
 		if r.v < r.min || r.v > r.max {
 			return fmt.Errorf("%s=%d 超出允许范围 [%d, %d]", r.name, r.v, r.min, r.max)

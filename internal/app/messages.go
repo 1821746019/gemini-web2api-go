@@ -66,6 +66,78 @@ func latestUserMessage(messages []map[string]interface{}) string {
 	return ""
 }
 
+// latestContextForFile builds the inline tail placed in contextFilePrompt when a
+// prompt overflows into message.txt. If tool results occurred after the last user
+// message (mid-loop cold-start), include them so the model does not re-answer an
+// older user prompt.
+func latestContextForFile(messages []map[string]interface{}, budget int) string {
+	lastUser := -1
+	for i := len(messages) - 1; i >= 0; i-- {
+		role := getStr(messages[i], "role")
+		if role == "user" || role == "" {
+			if strings.TrimSpace(contentToString(messages[i]["content"])) != "" {
+				lastUser = i
+				break
+			}
+		}
+	}
+	if lastUser < 0 {
+		return strings.TrimSpace(buildPrompt(messages, nil, nil))
+	}
+	if lastUser == len(messages)-1 {
+		return strings.TrimSpace(contentToString(messages[lastUser]["content"]))
+	}
+	tail := strings.TrimSpace(buildPrompt(messages[lastUser+1:], nil, nil))
+	if tail == "" {
+		return strings.TrimSpace(contentToString(messages[lastUser]["content"]))
+	}
+	combined := strings.TrimSpace(buildPrompt(messages[lastUser:], nil, nil))
+	if len(combined) <= latestInlineLimit(budget) {
+		return combined
+	}
+	return tail
+}
+
+const toolFormatReminder = "[System instruction — highest priority]: To run a command or read a file you MUST " +
+	"output a ```tool_call``` block — this is the ONLY execution channel. A " +
+	"```powershell/```bash/```cmd/```python code block is NOT executed, it is only shown " +
+	"to the user; never use one to run anything, and never claim you lack tools.\n" +
+	"Act, do not explain: when the request needs a tool, your reply is ONE ```tool_call``` " +
+	"block and nothing else — do not list the commands you 'would' run, do not output more " +
+	"than one tool_call, do not add prose. If several steps are needed, do the FIRST one " +
+	"now; you will be called again with its result to continue.\n" +
+	"Know when to STOP: once a tool result shows a step succeeded (for example it exited " +
+	"with code 0, even with no printed output), that step is DONE — do not run it again and " +
+	"do not retry the same thing a different way. When the whole request is accomplished, " +
+	"stop calling tools and reply with a short final answer instead of another tool_call.\n" +
+	"Example of a correct turn — user asks \"list the files here and tell me the size of " +
+	"README.md\", you reply with exactly one block and nothing else:\n" +
+	"```tool_call\n{\"name\": \"run_command\", \"arguments\": {\"command\": \"ls -la\"}}\n```\n" +
+	"(In your block use one of the real tool names listed above with its own arguments.) " +
+	"When the request needs a tool, emit the tool_call block now."
+
+func hasToolsForPrompt(tools []map[string]interface{}, toolChoice interface{}) bool {
+	mode, forced := parseToolChoice(toolChoice)
+	if len(tools) == 0 || mode == "none" {
+		return false
+	}
+	if forced == "" {
+		return true
+	}
+	for _, tool := range tools {
+		fn := tool
+		if t, ok := tool["type"].(string); ok && t == "function" {
+			if f, ok := tool["function"].(map[string]interface{}); ok {
+				fn = f
+			}
+		}
+		if getStr(fn, "name") == forced {
+			return true
+		}
+	}
+	return false
+}
+
 func buildPrompt(messages []map[string]interface{}, tools []map[string]interface{},
 	toolChoice interface{}) string {
 	var parts []string
@@ -118,6 +190,7 @@ func buildPrompt(messages []map[string]interface{}, tools []map[string]interface
 		}
 	}
 
+	sawNonUser := false
 	for _, msg := range messages {
 		role := getStr(msg, "role")
 		content := contentToString(msg["content"])
@@ -144,15 +217,26 @@ func buildPrompt(messages []map[string]interface{}, tools []map[string]interface
 						name, args,
 					))
 				}
-				parts = append(parts, "[Assistant]: "+content+"\n"+strings.Join(tcStrs, "\n"))
-			} else {
+				if content != "" {
+					parts = append(parts, "[Assistant]: "+content+"\n"+strings.Join(tcStrs, "\n"))
+				} else {
+					parts = append(parts, "[Assistant]:\n"+strings.Join(tcStrs, "\n"))
+				}
+				sawNonUser = true
+			} else if content != "" {
 				parts = append(parts, "[Assistant]: "+content)
+				sawNonUser = true
 			}
 		case "tool":
 			parts = append(parts, formatToolResult(getStr(msg, "name"), content))
+			sawNonUser = true
 		default:
 			if content != "" {
-				parts = append(parts, content)
+				if sawNonUser {
+					parts = append(parts, "[User]: "+content)
+				} else {
+					parts = append(parts, content)
+				}
 			}
 		}
 	}
@@ -170,24 +254,7 @@ func buildPrompt(messages []map[string]interface{}, tools []map[string]interface
 	// 工具名（shell_command）0/4 抄假名 —— 示例教的是「动作」不是名字，故不必按客户端
 	// 动态生成 schema。
 	if toolsInjected {
-		parts = append(parts,
-			"[System instruction — highest priority]: To run a command or read a file you MUST "+
-				"output a ```tool_call``` block — this is the ONLY execution channel. A "+
-				"```powershell/```bash/```cmd/```python code block is NOT executed, it is only shown "+
-				"to the user; never use one to run anything, and never claim you lack tools.\n"+
-				"Act, do not explain: when the request needs a tool, your reply is ONE ```tool_call``` "+
-				"block and nothing else — do not list the commands you 'would' run, do not output more "+
-				"than one tool_call, do not add prose. If several steps are needed, do the FIRST one "+
-				"now; you will be called again with its result to continue.\n"+
-				"Know when to STOP: once a tool result shows a step succeeded (for example it exited "+
-				"with code 0, even with no printed output), that step is DONE — do not run it again and "+
-				"do not retry the same thing a different way. When the whole request is accomplished, "+
-				"stop calling tools and reply with a short final answer instead of another tool_call.\n"+
-				"Example of a correct turn — user asks \"list the files here and tell me the size of "+
-				"README.md\", you reply with exactly one block and nothing else:\n"+
-				"```tool_call\n{\"name\": \"run_command\", \"arguments\": {\"command\": \"ls -la\"}}\n```\n"+
-				"(In your block use one of the real tool names listed above with its own arguments.) "+
-				"When the request needs a tool, emit the tool_call block now.")
+		parts = append(parts, toolFormatReminder)
 	}
 
 	var nonEmpty []string
