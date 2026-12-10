@@ -84,18 +84,44 @@ func latestContextForFile(messages []map[string]interface{}, budget int) string 
 	if lastUser < 0 {
 		return strings.TrimSpace(buildPrompt(messages, nil, nil))
 	}
+	offset := countAttachments(messages[:lastUser])
 	if lastUser == len(messages)-1 {
+		if offset > 0 {
+			idx := offset
+			return strings.TrimSpace(formatMessageContent(messages[lastUser]["content"], &idx))
+		}
 		return strings.TrimSpace(contentToString(messages[lastUser]["content"]))
 	}
-	tail := strings.TrimSpace(buildPrompt(messages[lastUser+1:], nil, nil))
+	tailOffset := countAttachments(messages[:lastUser+1])
+	tail := strings.TrimSpace(buildPromptWithAttachOffset(messages[lastUser+1:], nil, nil, tailOffset))
 	if tail == "" {
+		if offset > 0 {
+			idx := offset
+			return strings.TrimSpace(formatMessageContent(messages[lastUser]["content"], &idx))
+		}
 		return strings.TrimSpace(contentToString(messages[lastUser]["content"]))
 	}
-	combined := strings.TrimSpace(buildPrompt(messages[lastUser:], nil, nil))
+	combined := strings.TrimSpace(buildPromptWithAttachOffset(messages[lastUser:], nil, nil, offset))
 	if len(combined) <= latestInlineLimit(budget) {
 		return combined
 	}
 	return tail
+}
+
+func countAttachments(messages []map[string]interface{}) int {
+	n := 0
+	for _, msg := range messages {
+		parts, ok := msg["content"].([]interface{})
+		if !ok {
+			continue
+		}
+		for _, c := range parts {
+			if cm, ok := c.(map[string]interface{}); ok {
+				attachmentPromptMarker(cm, &n)
+			}
+		}
+	}
+	return n
 }
 
 const toolFormatReminder = "[System instruction — highest priority]: To run a command or read a file you MUST " +
@@ -140,6 +166,11 @@ func hasToolsForPrompt(tools []map[string]interface{}, toolChoice interface{}) b
 
 func buildPrompt(messages []map[string]interface{}, tools []map[string]interface{},
 	toolChoice interface{}) string {
+	return buildPromptWithAttachOffset(messages, tools, toolChoice, 0)
+}
+
+func buildPromptWithAttachOffset(messages []map[string]interface{}, tools []map[string]interface{},
+	toolChoice interface{}, attachOffset int) string {
 	var parts []string
 
 	toolsInjected := false
@@ -190,10 +221,24 @@ func buildPrompt(messages []map[string]interface{}, tools []map[string]interface
 		}
 	}
 
+	dialogueMsgs := 0
+	for _, msg := range messages {
+		if getStr(msg, "role") != "system" {
+			dialogueMsgs++
+		}
+	}
+	annotateAttachments := dialogueMsgs > 1 || attachOffset > 0
+
 	sawNonUser := false
+	attachIdx := attachOffset
 	for _, msg := range messages {
 		role := getStr(msg, "role")
-		content := contentToString(msg["content"])
+		var content string
+		if annotateAttachments {
+			content = formatMessageContent(msg["content"], &attachIdx)
+		} else {
+			content = contentToString(msg["content"])
+		}
 
 		switch role {
 		case "system":
@@ -264,6 +309,42 @@ func buildPrompt(messages []map[string]interface{}, tools []map[string]interface
 		}
 	}
 	return strings.Join(nonEmpty, "\n\n")
+}
+
+func formatMessageContent(content interface{}, attachIdx *int) string {
+	switch v := content.(type) {
+	case string:
+		return v
+	case []interface{}:
+		var texts []string
+		var markers []string
+		for _, c := range v {
+			cm, ok := c.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			t := getStr(cm, "type")
+			if t == "text" || t == "input_text" {
+				if txt := getStr(cm, "text"); txt != "" {
+					texts = append(texts, txt)
+				}
+				continue
+			}
+			if marker := attachmentPromptMarker(cm, attachIdx); marker != "" {
+				markers = append(markers, marker)
+			}
+		}
+		text := strings.Join(texts, " ")
+		if len(markers) == 0 {
+			return text
+		}
+		if text == "" {
+			return strings.Join(markers, "\n")
+		}
+		return text + "\n" + strings.Join(markers, "\n")
+	default:
+		return ""
+	}
 }
 
 func contentToString(content interface{}) string {

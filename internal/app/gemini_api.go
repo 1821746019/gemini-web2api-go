@@ -380,7 +380,7 @@ func handleGeminiModelItem(w http.ResponseWriter, r *http.Request) {
 	case action == "streamGenerateContent":
 		handleStreamGenerateContent(w, r, model)
 	case action == "countTokens":
-		handleGeminiCountTokens(w, r)
+		handleGeminiCountTokens(w, r, model)
 	default:
 		writeGeminiError(w, 404, fmt.Sprintf("unsupported method %q", action))
 	}
@@ -409,7 +409,11 @@ func parseGeminiRequest(w http.ResponseWriter, r *http.Request) (*geminiAPIReque
 
 // handleGeminiCountTokens: 用跟 usage 同一个 tiktoken 口径数拼好的 prompt。
 // 只是估算——上游没有给 token 数的接口。
-func handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) {
+func handleGeminiCountTokens(w http.ResponseWriter, r *http.Request, model string) {
+	if _, _, err := resolveModel(model); err != nil {
+		writeGeminiError(w, 400, err.Error())
+		return
+	}
 	_, messages, tools, toolChoice, ok := parseGeminiRequest(w, r)
 	if !ok {
 		return
@@ -540,7 +544,12 @@ func prepareGemini(w http.ResponseWriter, r *http.Request, model string) (*gemin
 	}
 	multiTurn := useMultiTurn(modelCfg, messages)
 	var images []pendingUpload
-	if !multiTurn {
+	if multiTurn {
+		if err := validateImageSources(messages); err != nil {
+			writeGeminiError(w, 400, err.Error())
+			return nil, false
+		}
+	} else {
 		images, err = collectImages(messages, "")
 		if err != nil {
 			writeGeminiError(w, 400, err.Error())
@@ -563,7 +572,7 @@ func (g *geminiCall) run(onDelta, onReasoning func(string)) (string, []ToolCall,
 		return callGeminiConv(g.messages, g.modelCfg, g.tools, g.toolChoice, onDelta, onReasoning,
 			conversationOptions{ctx: g.ctx, requestScope: g.requestScope, normalizeToolIDs: true})
 	}
-	return callGemini(g.prompt, g.latest, g.modelCfg, g.tools, g.images, onDelta, onReasoning)
+	return callGeminiCtx(g.ctx, g.prompt, g.latest, g.modelCfg, g.tools, g.images, onDelta, onReasoning)
 }
 
 // runGeminiCall 是调上游那一步，测试里替换成桩。
@@ -578,10 +587,7 @@ func handleGenerateContent(w http.ResponseWriter, r *http.Request, model string)
 	}
 	text, calls, res, err := runGeminiCall(g, nil, nil)
 	if err != nil {
-		status := 502
-		if _, ok := err.(*ModelDowngradedError); ok {
-			status = 429
-		}
+		status := apiCallErrorStatus(err)
 		recordRequest("gemini.generateContent", g.modelName, g.prompt, "", res, status, err.Error(), false)
 		writeGeminiCallError(w, err)
 		return
@@ -723,10 +729,7 @@ func handleStreamGenerateContent(w http.ResponseWriter, r *http.Request, model s
 	text, calls, res, err := runGeminiCall(g, onDelta, onReasoning)
 	ka.Stop() // 之后的收尾回到单 goroutine 写；Started() 也要在保活停下后再看
 	if err != nil {
-		status := 502
-		if _, ok := err.(*ModelDowngradedError); ok {
-			status = 429
-		}
+		status := apiCallErrorStatus(err)
 		recordRequest("gemini.streamGenerateContent", g.modelName, g.prompt, "", res, status, err.Error(), true)
 		if st.Started() {
 			st.fail(err)

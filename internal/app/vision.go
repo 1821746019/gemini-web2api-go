@@ -102,22 +102,10 @@ func collectImages(messages []map[string]interface{}, proxyURL string) ([]pendin
 					return nil, err
 				}
 				continue
-			case "image_url":
-				if iu, ok := cm["image_url"].(map[string]interface{}); ok {
-					src = getStr(iu, "url")
-				} else {
-					src = getStr(cm, "image_url")
-				}
-			case "input_image":
-				src = firstNonEmpty(getStr(cm, "image_url"), getStr(cm, "url"), getStr(cm, "data"))
-			case "video_url":
-				if vu, ok := cm["video_url"].(map[string]interface{}); ok {
-					src = getStr(vu, "url")
-				} else {
-					src = getStr(cm, "video_url")
-				}
-			case "input_video":
-				src = firstNonEmpty(getStr(cm, "video_url"), getStr(cm, "url"), getStr(cm, "data"))
+			case "image_url", "input_image":
+				src = imageSource(cm)
+			case "video_url", "input_video":
+				src = videoSource(cm)
 			default:
 				continue
 			}
@@ -137,6 +125,136 @@ func collectImages(messages []map[string]interface{}, proxyURL string) ([]pendin
 		}
 	}
 	return out, nil
+}
+
+func imageSource(cm map[string]interface{}) string {
+	switch getStr(cm, "type") {
+	case "image_url":
+		if iu, ok := cm["image_url"].(map[string]interface{}); ok {
+			return getStr(iu, "url")
+		}
+		return getStr(cm, "image_url")
+	case "input_image":
+		return firstNonEmpty(getStr(cm, "image_url"), getStr(cm, "url"), getStr(cm, "data"))
+	default:
+		return ""
+	}
+}
+
+func videoSource(cm map[string]interface{}) string {
+	switch getStr(cm, "type") {
+	case "video_url":
+		if vu, ok := cm["video_url"].(map[string]interface{}); ok {
+			return getStr(vu, "url")
+		}
+		return getStr(cm, "video_url")
+	case "input_video":
+		return firstNonEmpty(getStr(cm, "video_url"), getStr(cm, "url"), getStr(cm, "data"))
+	default:
+		return ""
+	}
+}
+
+func dataURLMime(src string) string {
+	if !strings.HasPrefix(src, "data:") {
+		return ""
+	}
+	comma := strings.Index(src, ",")
+	if comma < 0 {
+		return ""
+	}
+	meta := src[5:comma]
+	if i := strings.Index(meta, ";"); i > 0 {
+		return meta[:i]
+	}
+	if meta != "" {
+		return meta
+	}
+	return "image/png"
+}
+
+// attachmentPromptMarker returns an explicit inline marker for a non-text content part,
+// using the same 1-based indexing and filename convention as collectImages so the model
+// knows exactly which uploaded attachment belongs to which turn.
+func attachmentPromptMarker(cm map[string]interface{}, attachIdx *int) string {
+	switch getStr(cm, "type") {
+	case "image_url", "input_image":
+		src := strings.TrimSpace(imageSource(cm))
+		if src == "" {
+			return ""
+		}
+		*attachIdx++
+		if mime := dataURLMime(src); mime != "" {
+			if strings.HasPrefix(mime, "video/") {
+				return fmt.Sprintf("[Attached video #%d: video%d%s]", *attachIdx, *attachIdx, mediaExt(mime))
+			}
+			return fmt.Sprintf("[Attached image #%d: image%d%s]", *attachIdx, *attachIdx, mediaExt(mime))
+		}
+		return fmt.Sprintf("[Attached image #%d]", *attachIdx)
+	case "video_url", "input_video":
+		src := strings.TrimSpace(videoSource(cm))
+		if src == "" {
+			return ""
+		}
+		*attachIdx++
+		if mime := dataURLMime(src); mime != "" {
+			return fmt.Sprintf("[Attached video #%d: video%d%s]", *attachIdx, *attachIdx, mediaExt(mime))
+		}
+		return fmt.Sprintf("[Attached video #%d]", *attachIdx)
+	case "input_audio":
+		*attachIdx++
+		if audio, ok := cm["input_audio"].(map[string]interface{}); ok {
+			if format := strings.ToLower(getStr(audio, "format")); format != "" {
+				return fmt.Sprintf("[Attached audio #%d: audio%d.%s]", *attachIdx, *attachIdx, format)
+			}
+		}
+		return fmt.Sprintf("[Attached audio #%d]", *attachIdx)
+	case "file", "input_file":
+		*attachIdx++
+		name := firstNonEmpty(getStr(cm, "filename"), getStr(cm, "name"))
+		if fileObj, ok := cm["file"].(map[string]interface{}); ok && name == "" {
+			name = firstNonEmpty(getStr(fileObj, "filename"), getStr(fileObj, "name"))
+		}
+		if name != "" {
+			return fmt.Sprintf("[Attached file #%d: %s]", *attachIdx, name)
+		}
+		return fmt.Sprintf("[Attached file #%d]", *attachIdx)
+	default:
+		return ""
+	}
+}
+
+// validateImageSources checks image URL syntax/data-URL decoding synchronously before streaming,
+// without fetching remote http(s) URLs so multi-turn history replays avoid re-downloading old images.
+func validateImageSources(messages []map[string]interface{}) error {
+	idx := 0
+	for _, m := range messages {
+		parts, ok := m["content"].([]interface{})
+		if !ok {
+			continue
+		}
+		for _, c := range parts {
+			cm, ok := c.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			src := imageSource(cm)
+			if strings.TrimSpace(src) == "" {
+				continue
+			}
+			idx++
+			if strings.HasPrefix(src, "data:") {
+				if _, err := decodeDataURL(src, idx); err != nil {
+					return err
+				}
+				continue
+			}
+			if !strings.HasPrefix(src, "http://") && !strings.HasPrefix(src, "https://") {
+				return fmt.Errorf("image %d: unsupported source (want a data: URL or http(s) link)", idx)
+			}
+		}
+	}
+	return nil
 }
 
 func firstNonEmpty(vals ...string) string {

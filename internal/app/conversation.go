@@ -31,9 +31,10 @@ type convState struct {
 	authuser              int // 登录号的账号序号（/u/N）；整条会话不变，匿名为 0
 	proxyID               int64
 	proxyURL              string
-	updated               time.Time
+	updated      time.Time
 	archived     bool            // a confirmed older reply; use BranchConversation, never append to it directly
 	branched     bool            // cloned via KDNZr; must omit inner[49]=40 to keep copied history
+	sessionMeta  string          // compact session-scoped path/ID lines from system prompt, for fork/rewind update notices
 	reqCtx       context.Context // transient per-request cancellation context; never persisted in convStore
 	reqLatest    string          // transient per-request latest turn text for prepareContextFile
 	reqHasTools  bool            // transient per-request flag to preserve tool instructions in contextFilePrompt
@@ -96,45 +97,55 @@ func convTakeLocked(keys []string) (*convState, int, []*convState) {
 }
 
 // convTakeForCall takes a prefix match and registers an in-flight guard for active heads.
-// If the matching active head was just taken by a request whose ctx is already canceled
-// (e.g. client steer racing ahead of socket teardown), wait briefly for it to archive/restore.
+// If a deeper prefix is currently in-flight (e.g. client steer racing ahead of socket
+// teardown on a multi-turn conversation with older archived anchors), wait briefly for it
+// to archive/restore before consuming from convStore.
 func convTakeForCall(keys []string, ctx context.Context) (*convState, int, func()) {
-	waitAndRetry := func() (*convFlight, bool) {
+	findDeeperFlightLocked := func() (*convFlight, bool) {
+		storeIdx := -1
 		for i := len(keys) - 2; i >= 0; i-- {
-			if f := convInFlight[keys[i]]; f != nil && f.ctx != nil && f.ctx.Err() != nil {
-				return f, true
+			if st, ok := convStore[keys[i]]; ok && time.Since(st.updated) <= convTTL {
+				storeIdx = i
+				break
 			}
+		}
+		var fallback *convFlight
+		for i := len(keys) - 2; i > storeIdx; i-- {
+			if f := convInFlight[keys[i]]; f != nil {
+				if f.ctx != nil && f.ctx.Err() != nil {
+					return f, true
+				}
+				if fallback == nil {
+					fallback = f
+				}
+			}
+		}
+		if fallback != nil {
+			return fallback, true
 		}
 		return nil, false
 	}
 
 	convMu.Lock()
-	found, foundIdx, orphans := convTakeLocked(keys)
-	if found == nil {
-		if f, ok := waitAndRetry(); ok {
-			convMu.Unlock()
-			for _, st := range orphans {
-				maybeAutoDeleteConv(st)
+	if f, ok := findDeeperFlightLocked(); ok {
+		convMu.Unlock()
+		timer := time.NewTimer(250 * time.Millisecond)
+		if ctx != nil && ctx.Done() != nil {
+			select {
+			case <-f.done:
+			case <-ctx.Done():
+			case <-timer.C:
 			}
-			orphans = nil
-			timer := time.NewTimer(250 * time.Millisecond)
-			if ctx != nil && ctx.Done() != nil {
-				select {
-				case <-f.done:
-				case <-ctx.Done():
-				case <-timer.C:
-				}
-			} else {
-				select {
-				case <-f.done:
-				case <-timer.C:
-				}
+		} else {
+			select {
+			case <-f.done:
+			case <-timer.C:
 			}
-			timer.Stop()
-			convMu.Lock()
-			found, foundIdx, orphans = convTakeLocked(keys)
 		}
+		timer.Stop()
+		convMu.Lock()
 	}
+	found, foundIdx, orphans := convTakeLocked(keys)
 	var release func()
 	if found != nil && !found.archived && foundIdx > 0 {
 		key := keys[foundIdx-1]
@@ -863,6 +874,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	if !fresh {
 		parent = *conv
 	}
+	currSessionMeta := extractSessionMeta(messages)
 	var prompt, latest string
 	hasTools := hasToolsForPrompt(tools, toolChoice)
 	if fresh {
@@ -874,6 +886,13 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	} else {
 		delta := messages[prefixLen:]
 		prompt = buildPrompt(delta, nil, nil)
+		if sysDiff := systemContextDiff(conv.sessionMeta, currSessionMeta); sysDiff != "" {
+			if prompt != "" {
+				prompt = sysDiff + "\n\n" + prompt
+			} else {
+				prompt = sysDiff
+			}
+		}
 		latest = latestContextForFile(delta, rtCfg().MaxPromptBytes)
 		if hasTools && (conv.archived || deltaContainsUserMessage(delta)) {
 			prompt += "\n\n[System reminder]: If you need a tool, reply with ONE ```tool_call``` block and nothing else. Never output [Tool result for ...] or [Assistant]: lines."
@@ -999,6 +1018,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		convPut(prefixKeys[prefixLen-1], &parent)
 	}
 	// Save the exact logical assistant turn, including tool calls.
+	conv.sessionMeta = currSessionMeta
 	keys := convPrefixKeys(conversationMessagesWithReply(messages, text, toolCalls), scope, opt.normalizeToolIDs)
 	if len(keys) > 0 {
 		convPut(keys[len(keys)-1], conv)

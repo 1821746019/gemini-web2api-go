@@ -1,10 +1,15 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // 带工具调用历史的请求翻成 prompt 后，函数声明、上一轮的调用和工具结果都得在里面，
@@ -385,5 +390,74 @@ func TestGeminiUsageThoughtsMultiplierAndToolCalls(t *testing.T) {
 	}
 	if u["totalTokenCount"] != u["promptTokenCount"]+u["candidatesTokenCount"]+u["thoughtsTokenCount"] {
 		t.Fatalf("totalTokenCount mismatch: %v", u)
+	}
+}
+
+func TestMultiTurnRejectsEmptyOrUnsupportedImageURLBeforeStreaming(t *testing.T) {
+	old := rtCfg()
+	defer func() { rtMu.Lock(); rtVal = old; rtMu.Unlock() }()
+	rtMu.Lock()
+	rtVal.MultiTurn = true
+	rtMu.Unlock()
+
+	t.Run("empty-image-url-chat-and-responses", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			handler func(http.ResponseWriter, *http.Request)
+			body    string
+		}{
+			{"chat", handleChatCompletions, `{"model":"gemini-3.6-flash","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":""}}]}]}`},
+			{"responses", handleResponses, `{"model":"gemini-3.6-flash","input":[{"role":"user","content":[{"type":"input_image","image_url":""}]}]}`},
+		} {
+			w := httptest.NewRecorder()
+			tc.handler(w, httptest.NewRequest("POST", "/v1", strings.NewReader(tc.body)))
+			if w.Code != 400 {
+				t.Fatalf("%s empty image_url should return 400, got %d %s", tc.name, w.Code, w.Body.String())
+			}
+		}
+	})
+
+	t.Run("streaming-responses-rejects-bad-scheme-with-400", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		body := `{"model":"gemini-3.6-flash","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"hi"},{"type":"input_image","image_url":"ftp://bad.example/x.png"}]}]}`
+		handleResponses(w, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(body)))
+		if w.Code != 400 || strings.Contains(w.Body.String(), "response.created") {
+			t.Fatalf("expected HTTP 400 before SSE stream, got %d %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("countTokens-rejects-unknown-model", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		handleGeminiModelItem(w, httptest.NewRequest("POST", "/v1beta/models/no-such-model:countTokens",
+			strings.NewReader(`{"contents":[{"parts":[{"text":"hi"}]}]}`)))
+		if w.Code != 400 {
+			t.Fatalf("countTokens unknown model expected 400, got %d %s", w.Code, w.Body.String())
+		}
+	})
+}
+
+func TestCallGeminiCtxCancelsOnClientDisconnect(t *testing.T) {
+	resetConversationTestState(t)
+	withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+		select {
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		case <-time.After(2 * time.Second):
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("late")), Request: r}, nil
+		}
+	})
+	rtMu.Lock()
+	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts = false, true, 1
+	rtMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, _, _, err := callGeminiCtx(ctx, "hello", "hello", Models["gemini-3.5-flash-lite"], nil, nil, nil, nil)
+	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context cancellation error, got %v", err)
+	}
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("callGeminiCtx waited too long after cancel: %s", time.Since(start))
 	}
 }

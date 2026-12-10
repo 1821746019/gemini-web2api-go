@@ -552,13 +552,21 @@ type fileRef struct {
 // 匿名能把文件传上去，但对话里一引用就被服务端回 1100。
 func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pendingUpload,
 	onDelta, onReasoning func(string)) (*StreamResult, error) {
+	return streamGenerateWithFilesCtx(context.Background(), prompt, latest, mc, pending, onDelta, onReasoning)
+}
+
+func streamGenerateWithFilesCtx(ctx context.Context, prompt, latest string, mc ModelConfig, pending []pendingUpload,
+	onDelta, onReasoning func(string)) (*StreamResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// strict_model 换号：被降级的号记冷却、本次排除，换下一个号重来。上限跟 XSRF 换号
 	// 一样是 maxCookieTries——连着几个号都降级，说明池子整体见底，不是撞上个别号。
 	exclude := map[int64]bool{}
 	var res *StreamResult
 	var err error
 	for try := 0; try < maxCookieTries; try++ {
-		next, nextErr := streamGenerateOnce(prompt, latest, mc, pending, onDelta, onReasoning, exclude)
+		next, nextErr := streamGenerateOnceCtx(ctx, prompt, latest, mc, pending, onDelta, onReasoning, exclude)
 		var exhausted *ModelDowngradedError
 		if try > 0 && errors.As(nextErr, &exhausted) && exhausted.Reported == "" {
 			// 换号时已经没号可挑：报上一个号真实的降级（带自报模型名），补上解冻时间
@@ -568,8 +576,11 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 			}
 			return res, err
 		}
+		if try > 0 && next != nil && next.AccountID == 0 && (!rtCfg().FallbackAnon || modelNeedsLogin(mc)) {
+			return res, err
+		}
 		res, err = next, nextErr
-		if !retryOnAnotherAccount(res, err, mc, exclude) {
+		if ctx.Err() != nil || !retryOnAnotherAccount(res, err, mc, exclude) {
 			return res, err
 		}
 	}
@@ -578,6 +589,17 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 
 func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pendingUpload,
 	onDelta, onReasoning func(string), exclude map[int64]bool) (*StreamResult, error) {
+	return streamGenerateOnceCtx(context.Background(), prompt, latest, mc, pending, onDelta, onReasoning, exclude)
+}
+
+func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelConfig, pending []pendingUpload,
+	onDelta, onReasoning func(string), exclude map[int64]bool) (*StreamResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return &StreamResult{}, err
+	}
 	var files []fileRef
 
 	// 先挑号，再按它上次绑的出口挑代理 —— 同一个账号要尽量固定从同一个 IP 出去，
@@ -920,7 +942,15 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		HexID: mc.HexID, Mode: mode, Think: mc.thinkWire(),
 		Cookie: cookieStr, SAPISID: sapisid, AuthUser: authUser,
 	}
-	for attempt := 0; attempt < rtCfg().RetryAttempts; attempt++ {
+	attempts := rtCfg().RetryAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			lastErr = err
+			break
+		}
 		var statusCode int
 		var raw []byte
 		var ttfb int64
@@ -928,9 +958,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		var err error
 		if useWC {
 			wcReq.Cookie = cookieStr
-			statusCode, raw, ttfb, setCookie, err = doWebChannelRequest(wcReq, proxyURL, lineCB)
+			statusCode, raw, ttfb, setCookie, err = doWebChannelRequestCtx(ctx, wcReq, proxyURL, lineCB)
 		} else {
-			statusCode, raw, ttfb, setCookie, err = doGeminiRequest(endpoint, body, geminiHeaders, proxyURL, lineCB)
+			statusCode, raw, ttfb, setCookie, err = doGeminiRequestCtx(ctx, endpoint, body, geminiHeaders, proxyURL, lineCB)
 		}
 		if len(setCookie) > 0 && cookieID > 0 {
 			if merged := mergeSetCookie(cookieStr, setCookie); merged != cookieStr {
@@ -950,6 +980,10 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		}
 		if err != nil {
 			lastErr = err
+			if ctx.Err() != nil {
+				lastErr = ctx.Err()
+				break
+			}
 			// 出错话术不记进代理健康度：匿名直连也一样出，跟出口无关，算进去会误熔断。
 			// 空闲超时同理不记：首字节已经到了（出口通的），是上游开流后自己卡住，不是出口的锅。
 			if pickedOK && !errors.Is(err, errUpstreamFailureReply) && !errors.Is(err, errIdleTimeout) {
@@ -963,9 +997,12 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				logf("上游超时，retry_on_timeout 关着，不再重试: %v", err)
 				break
 			}
-			if attempt < rtCfg().RetryAttempts-1 {
-				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, err)
-				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
+			if attempt < attempts-1 {
+				logf("retry %d/%d: %v", attempt+1, attempts, err)
+				if !sleepWithCtx(ctx, time.Duration(rtCfg().RetryDelaySec)*time.Second) {
+					lastErr = ctx.Err()
+					break
+				}
 			}
 			continue
 		}
@@ -993,8 +1030,11 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			if tracker.emitted != "" || rtracker.emitted != "" {
 				break
 			}
-			if attempt < rtCfg().RetryAttempts-1 {
-				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
+			if attempt < attempts-1 {
+				if !sleepWithCtx(ctx, time.Duration(rtCfg().RetryDelaySec)*time.Second) {
+					lastErr = ctx.Err()
+					break
+				}
 			}
 			continue
 		}
@@ -1020,9 +1060,12 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			if tracker.emitted != "" || rtracker.emitted != "" {
 				break
 			}
-			if attempt < rtCfg().RetryAttempts-1 {
-				logf("retry %d/%d: 空响应（无内容帧，%d 字节）", attempt+1, rtCfg().RetryAttempts, len(raw))
-				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
+			if attempt < attempts-1 {
+				logf("retry %d/%d: 空响应（无内容帧，%d 字节）", attempt+1, attempts, len(raw))
+				if !sleepWithCtx(ctx, time.Duration(rtCfg().RetryDelaySec)*time.Second) {
+					lastErr = ctx.Err()
+					break
+				}
 			}
 			continue
 		}
@@ -1032,9 +1075,12 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			if tracker.emitted != "" || rtracker.emitted != "" {
 				break
 			}
-			if attempt < rtCfg().RetryAttempts-1 {
-				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, lastErr)
-				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
+			if attempt < attempts-1 {
+				logf("retry %d/%d: %v", attempt+1, attempts, lastErr)
+				if !sleepWithCtx(ctx, time.Duration(rtCfg().RetryDelaySec)*time.Second) {
+					lastErr = ctx.Err()
+					break
+				}
 			}
 			continue
 		}
@@ -1099,7 +1145,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		}
 		return result, nil
 	}
-	if lastErr != nil {
+	if lastErr != nil && ctx.Err() == nil {
 		markCookieByStatus(cookieID, lastStatus, lastErr.Error())
 	}
 	return attrib(lastErr)

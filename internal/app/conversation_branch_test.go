@@ -411,3 +411,155 @@ func TestConvSweepAutoDeletesOnlyOrphanExpiredConvs(t *testing.T) {
 		t.Fatalf("expected only c_orphan deleted, got %v", deleted)
 	}
 }
+
+func TestForkWithChangedSessionMetadataAndImagesReusesAndBranchesWithoutReplay(t *testing.T) {
+	resetConversationTestState(t)
+	seedConversationTestLogin(t, "fork-metadata-images")
+	seq := 0
+	uploads := 0
+	var events []string
+	var prompts []string
+	withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		hdr := make(http.Header)
+		var body string
+		switch r.Header.Get("X-Goog-Upload-Command") {
+		case "start":
+			hdr.Set("X-Goog-Upload-Url", "https://push.clients6.google.com/upload/fork-img")
+		case "upload, finalize":
+			uploads++
+			body = fmt.Sprintf("/contrib_service/ttl_1d/fork-img-%d", uploads)
+		default:
+			form, err := url.ParseQuery(string(data))
+			if err != nil {
+				return nil, err
+			}
+			switch rpc := r.URL.Query().Get("rpcids"); rpc {
+			case "KDNZr":
+				var env [][][]any
+				if err := json.Unmarshal([]byte(form.Get("f.req")), &env); err != nil {
+					return nil, err
+				}
+				var args []string
+				if err := json.Unmarshal([]byte(env[0][0][1].(string)), &args); err != nil {
+					return nil, err
+				}
+				seq++
+				bcid := fmt.Sprintf("c_fork_%d", seq)
+				brid := fmt.Sprintf("r_fork_%d_0", seq)
+				events = append(events, fmt.Sprintf("branch:%s@%s->%s", args[0], args[1], bcid))
+				row := make([]any, 18)
+				row[0], row[1], row[17] = bcid, "Branch", []any{brid, args[0], args[1], "title"}
+				body = conversationTestRPC(t, rpc, []any{row})
+			case "hNvQHb":
+				bcid := fmt.Sprintf("c_fork_%d", seq)
+				brid := fmt.Sprintf("r_fork_%d_0", seq)
+				brcid := fmt.Sprintf("rc_fork_%d_0", seq)
+				turn := []any{[]any{bcid, brid}, nil, nil, []any{[]any{[]any{brcid}}, nil, nil, brcid}}
+				body = conversationTestRPC(t, rpc, []any{[]any{turn}})
+			default:
+				inner, err := decodeConversationTestMessage(form)
+				if err != nil {
+					return nil, err
+				}
+				prompt := inner[0].([]any)[0].(string)
+				prompts = append(prompts, prompt)
+				ids := inner[2].([]any)
+				cid := ids[0].(string)
+				if cid == "" {
+					cid = "c_A"
+				}
+				events = append(events, fmt.Sprintf("send:%s:turn=%v", cid, inner[17]))
+				rid := fmt.Sprintf("r_%d", len(prompts))
+				body = conversationTestRawWithIDs(t, fmt.Sprintf("reply_%d", len(prompts)), cid, rid, "rc_"+rid)
+			}
+		}
+		return &http.Response{StatusCode: 200, Header: hdr, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	rtMu.Lock()
+	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts = true, false, 1
+	rtMu.Unlock()
+
+	sysPrompt := func(convID, workdir string) map[string]any {
+		return map[string]any{
+			"role": "system",
+			"content": fmt.Sprintf(
+				"<identity>Antigravity</identity>\n<user_information>\nActive Workspaces:\n- %s\nCommand Working Directory: %s\nConversation ID: %s\nArtifact Directory Path: C:\\brain\\%s\n</user_information>",
+				workdir, workdir, convID, convID,
+			),
+		}
+	}
+	imgMsg := func(text, b64, ts string) map[string]any {
+		return map[string]any{
+			"role": "user",
+			"content": []any{
+				map[string]any{"type": "text", "text": text + "\n<ADDITIONAL_METADATA>\nThe current local time is: " + ts + "\n</ADDITIONAL_METADATA>"},
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + b64}},
+			},
+		}
+	}
+	mc := Models["gemini-4-neon"]
+	ask := func(hist []map[string]any) {
+		t.Helper()
+		if _, _, _, err := callGeminiConv(hist, mc, nil, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Session A: turn 1 (img1) -> turn 2 (img2)
+	sysA := sysPrompt("conv-A-1111", `C:\repo\main`)
+	u1 := imgMsg("first image", "iVBORw0KGgpB", "2026-12-10T13:15:00+08:00")
+	ask([]map[string]any{sysA, u1})
+	u2 := imgMsg("second image", "iVBORw0KGgpC", "2026-12-10T13:18:00+08:00")
+	histA2 := []map[string]any{sysA, u1, {"role": "assistant", "content": "reply_1"}, u2}
+	ask(histA2)
+	histA2Full := append(histA2, map[string]any{"role": "assistant", "content": "reply_2"})
+
+	// Session B forks from Session A's latest turn with a NEW Conversation ID / Artifact Directory / worktree
+	sysB := sysPrompt("conv-B-2222", `C:\repo\worktree-B`)
+	histB := append([]map[string]any{sysB}, histA2Full[1:]...)
+	histB = append(histB, map[string]any{"role": "user", "content": "continue in session B"})
+	ask(histB)
+
+	// Return to Session A: must branch via KDNZr from archived turn 2, never replay full history or re-upload images
+	histA3 := append(append([]map[string]any{}, histA2Full...), map[string]any{"role": "user", "content": "continue in session A"})
+	ask(histA3)
+
+	// Rewind Session A: edit turn 2 user message (even if system Conversation ID changes on rewind!)
+	sysARewind := sysPrompt("conv-A-rewind-3333", `C:\repo\main`)
+	histARewind := []map[string]any{
+		sysARewind,
+		imgMsg("first image", "iVBORw0KGgpB", "2026-12-10T13:45:00+08:00"),
+		{"role": "assistant", "content": "reply_1"},
+		{"role": "user", "content": "edited turn 2 after rewind"},
+	}
+	ask(histARewind)
+
+	if uploads != 2 {
+		t.Fatalf("expected only the original 2 image uploads (zero re-uploads on fork/rewind), got %d", uploads)
+	}
+	wantEvents := []string{
+		"send:c_A:turn=[[0]]",
+		"send:c_A:turn=[[1]]",
+		"send:c_A:turn=[[2]]",
+		"branch:c_A@r_2->c_fork_1",
+		"send:c_fork_1:turn=[[2]]",
+		"branch:c_A@r_1->c_fork_2",
+		"send:c_fork_2:turn=[[1]]",
+	}
+	if !reflect.DeepEqual(events, wantEvents) {
+		t.Fatalf("fork/rewind events mismatch:\n got: %v\nwant: %v", events, wantEvents)
+	}
+	if !strings.Contains(prompts[2], "[System context update]:") || !strings.Contains(prompts[2], "Conversation ID: conv-B-2222") {
+		t.Fatalf("expected Session B continuation to include updated session metadata, got %q", prompts[2])
+	}
+	if strings.Contains(prompts[2], "first image") || strings.Contains(prompts[3], "first image") || strings.Contains(prompts[4], "first image") {
+		t.Fatalf("fork/rewind must send only delta, not full history replay: %q", prompts[2:])
+	}
+	if strings.Contains(prompts[3], "[System context update]:") {
+		t.Fatalf("returning to Session A with unchanged system prompt must not inject system update: %q", prompts[3])
+	}
+}

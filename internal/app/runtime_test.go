@@ -1,6 +1,10 @@
 package app
 
-import "testing"
+import (
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
 
 // request_timeout_sec 上限 1200（#83）：长思考 + 长输出的 Carbon 请求能跑过 600 秒，
 // 总超时不会被持续输出重置。卡住的请求另有 stream_idle_timeout_sec 兜底。
@@ -40,5 +44,25 @@ func TestThoughtsTokenMultiplierBounds(t *testing.T) {
 		if err := validateRuntimeConfig(c); (err == nil) != tc.ok {
 			t.Errorf("thoughts_token_multiplier=%d: err=%v, want ok=%v", tc.v, err, tc.ok)
 		}
+	}
+}
+
+func TestAdminConfigPutPartialPayloadPreservesExistingFields(t *testing.T) {
+	saved := cfg
+	t.Cleanup(func() { cfg = saved; initRuntimeConfig() })
+	cfg = defaultConfig()
+	cfg.DBPath = saved.DBPath
+	initRuntimeConfig()
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("PUT", "/admin/api/config", strings.NewReader(`{"retry_attempts":5}`))
+	handleAdminConfig(w, req)
+	if w.Code != 200 {
+		t.Fatalf("partial PUT failed: %d %s", w.Code, w.Body.String())
+	}
+	got := rtCfg()
+	if got.RetryAttempts != 5 || !got.MultiTurn || !got.AutoDeleteConversation ||
+		got.ThoughtsTokenMultiplier != 10 || got.RotateIntervalMin != 20 {
+		t.Fatalf("partial PUT wiped existing defaults: %+v", got)
 	}
 }

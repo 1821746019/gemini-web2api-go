@@ -916,3 +916,143 @@ func TestContextFilePromptSmallBudgetDoesNotOverflow(t *testing.T) {
 		t.Fatalf("expected contextFilePrompt to trim within budget=380, got len=%d: %q", len(got), got)
 	}
 }
+
+func TestBuildPromptAnnotatesAttachmentsPerTurnOnMultiTurnReplay(t *testing.T) {
+	msgs := []map[string]interface{}{
+		{"role": "system", "content": "be helpful"},
+		{"role": "user", "content": []interface{}{
+			map[string]interface{}{"type": "text", "text": "check screenshot one"},
+			map[string]interface{}{"type": "image_url", "image_url": map[string]interface{}{"url": "data:image/png;base64,iVBORw0KGgpB"}},
+		}},
+		{"role": "assistant", "content": "looks good"},
+		{"role": "user", "content": []interface{}{
+			map[string]interface{}{"type": "image_url", "image_url": map[string]interface{}{"url": "data:image/jpeg;base64,/9j/4AAQ"}},
+		}},
+		{"role": "assistant", "content": "got second"},
+		{"role": "user", "content": "which turn had which image?"},
+	}
+	got := buildPrompt(msgs, nil, nil)
+	idx1 := strings.Index(got, "check screenshot one\n[Attached image #1: image1.png]")
+	idxA1 := strings.Index(got, "[Assistant]: looks good")
+	idx2 := strings.Index(got, "[User]: [Attached image #2: image2.jpg]")
+	idxA2 := strings.Index(got, "[Assistant]: got second")
+	if idx1 < 0 || idxA1 < 0 || idx2 < 0 || idxA2 < 0 || !(idx1 < idxA1 && idxA1 < idx2 && idx2 < idxA2) {
+		t.Fatalf("multi-turn prompt must annotate each image at its exact turn, got:\n%s", got)
+	}
+
+	// Single-turn prompt must not alter clean user text.
+	single := []map[string]interface{}{
+		{"role": "user", "content": []interface{}{
+			map[string]interface{}{"type": "text", "text": "Read."},
+			map[string]interface{}{"type": "image_url", "image_url": map[string]interface{}{"url": "data:image/png;base64,iVBORw0KGgpB"}},
+		}},
+	}
+	if singleGot := buildPrompt(single, nil, nil); singleGot != "Read." {
+		t.Fatalf("single-turn prompt should stay clean, got %q", singleGot)
+	}
+}
+
+func TestConvTakeForCallWaitsBrieflyForInFlightBeforeCancelObserved(t *testing.T) {
+	resetConversationTestState(t)
+	convMu.Lock()
+	convStore["k_head"] = &convState{cid: "c_steer_race", rid: "r_1", isLogin: true, turn: 1, updated: time.Now()}
+	convMu.Unlock()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	_, _, release1 := convTakeForCall([]string{"k_head", "next1"}, ctx1)
+
+	// Simulate steer arriving slightly before ctx1 cancellation is observed on server.
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		cancel1()
+		convPut("k_head", &convState{cid: "c_steer_race", rid: "r_1", isLogin: true, turn: 1, archived: true})
+		release1()
+	}()
+
+	got, prefixLen, release2 := convTakeForCall([]string{"k_head", "next2"}, context.Background())
+	defer release2()
+	if got == nil || !got.archived || prefixLen != 1 || got.cid != "c_steer_race" {
+		t.Fatalf("steer arriving before ctx1 cancel observed should still receive archived anchor, got=%+v prefixLen=%d", got, prefixLen)
+	}
+}
+
+func TestConvTakeForCallWaitsForDeeperInFlightOverArchivedAncestor(t *testing.T) {
+	resetConversationTestState(t)
+	convMu.Lock()
+	convStore["k1"] = &convState{cid: "c_multi", rid: "r_1", isLogin: true, turn: 1, archived: true, updated: time.Now()}
+	convStore["k2"] = &convState{cid: "c_multi", rid: "r_2", isLogin: true, turn: 2, archived: false, updated: time.Now()}
+	convMu.Unlock()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	_, _, release1 := convTakeForCall([]string{"k1", "k2", "k3_orig"}, ctx1)
+
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		cancel1()
+		convPut("k2", &convState{cid: "c_multi", rid: "r_2", isLogin: true, turn: 2, archived: true})
+		release1()
+	}()
+
+	got, prefixLen, release2 := convTakeForCall([]string{"k1", "k2", "k3_steer"}, context.Background())
+	defer release2()
+	if got == nil || !got.archived || prefixLen != 2 || got.rid != "r_2" {
+		t.Fatalf("steer on >=2-turn conversation must wait for deeper in-flight k2 instead of matching stale k1, got=%+v prefixLen=%d", got, prefixLen)
+	}
+}
+
+func TestSystemContextDiffPreservesWorkspacesHeaderAndRemovals(t *testing.T) {
+	sysA := "Active Workspaces:\n- C:\\repo\\main\n- C:\\repo\\extra\nConversation ID: conv-A"
+	sysB := "Active Workspaces:\n- C:\\repo\\worktree-B\nConversation ID: conv-B"
+	sysShrink := "Active Workspaces:\n- C:\\repo\\main\nConversation ID: conv-A"
+
+	metaA := extractSessionMeta([]map[string]interface{}{{"role": "system", "content": sysA}})
+	metaB := extractSessionMeta([]map[string]interface{}{{"role": "system", "content": sysB}})
+	metaShrink := extractSessionMeta([]map[string]interface{}{{"role": "system", "content": sysShrink}})
+
+	diffB := systemContextDiff(metaA, metaB)
+	if !strings.Contains(diffB, "Active Workspaces:\n- C:\\repo\\worktree-B") || !strings.Contains(diffB, "Conversation ID: conv-B") {
+		t.Fatalf("expected full Active Workspaces block and Conversation ID in diff, got %q", diffB)
+	}
+	diffShrink := systemContextDiff(metaA, metaShrink)
+	if !strings.Contains(diffShrink, "Active Workspaces:\n- C:\\repo\\main") {
+		t.Fatalf("removing a workspace must produce an updated Active Workspaces block, got %q", diffShrink)
+	}
+}
+
+func TestLatestContextForFilePreservesAttachmentNumbers(t *testing.T) {
+	msgs := []map[string]interface{}{
+		{"role": "user", "content": []interface{}{
+			map[string]interface{}{"type": "text", "text": "first"},
+			map[string]interface{}{"type": "image_url", "image_url": map[string]interface{}{"url": "data:image/png;base64,iVBORw0KGgpB"}},
+		}},
+		{"role": "assistant", "content": "seen first"},
+		{"role": "user", "content": []interface{}{
+			map[string]interface{}{"type": "text", "text": "second"},
+			map[string]interface{}{"type": "image_url", "image_url": map[string]interface{}{"url": "data:image/jpeg;base64,/9j/4AAQ"}},
+		}},
+		{"role": "assistant", "tool_calls": []interface{}{conversationTestCall("c1", "read_file", `{"path":"a.go"}`)}},
+		{"role": "tool", "name": "read_file", "tool_call_id": "c1", "content": "ok"},
+	}
+	got := latestContextForFile(msgs, 32000)
+	if !strings.Contains(got, "[Attached image #2: image2.jpg]") || strings.Contains(got, "[Attached image #1:") {
+		t.Fatalf("latestContextForFile must preserve attachment index #2, got %q", got)
+	}
+}
+
+func TestNormalizeUserForPrefixMidMessageEphemeralBlock(t *testing.T) {
+	withMeta := "part1\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-10T13:15:00+08:00\n</ADDITIONAL_METADATA>\npart2"
+	withoutMeta := "part1\npart2"
+	if got := normalizeUserForPrefix(withMeta); got != withoutMeta {
+		t.Fatalf("mid-message ephemeral block should collapse cleanly to %q, got %q", withoutMeta, got)
+	}
+	leadMeta := "<USER_SETTINGS_CHANGE>\nchanged\n</USER_SETTINGS_CHANGE>\npart1"
+	if got := normalizeUserForPrefix(leadMeta); got != "part1" {
+		t.Fatalf("leading ephemeral block mismatch: %q", got)
+	}
+	trailMeta := "part1\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>"
+	if got := normalizeUserForPrefix(trailMeta); got != "part1" {
+		t.Fatalf("trailing ephemeral block mismatch: %q", got)
+	}
+}

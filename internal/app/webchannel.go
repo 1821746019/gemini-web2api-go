@@ -407,6 +407,16 @@ func wcParseStatus(p json.RawMessage) *wcStatusError {
 // (HTTP 状态, 老格式的 raw, TTFB 毫秒, Set-Cookie, err)。下行错误按 wcStatusError.httpStatus
 // 映射成状态码，body 是错误文本，让上层的重试和 cookie 健康度逻辑原样生效。
 func doWebChannelRequest(r wcRequest, proxyURL string, onLine func(string) error) (int, []byte, int64, []string, error) {
+	return doWebChannelRequestCtx(context.Background(), r, proxyURL, onLine)
+}
+
+func doWebChannelRequestCtx(parentCtx context.Context, r wcRequest, proxyURL string, onLine func(string) error) (int, []byte, int64, []string, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if err := parentCtx.Err(); err != nil {
+		return 0, nil, 0, nil, err
+	}
 	sendAt := time.Now()
 	apiKey, err := webChannelAPIKey(proxyURL)
 	if err != nil {
@@ -416,7 +426,7 @@ func doWebChannelRequest(r wcRequest, proxyURL string, onLine func(string) error
 	if timeout <= 0 {
 		timeout = 300 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
 	var setCookie []string

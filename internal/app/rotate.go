@@ -50,9 +50,23 @@ const (
 var rotate1PSIDTSCookies = []string{"__Secure-1PSID", "__Secure-1PSIDTS"}
 
 var (
-	psidtsMu     sync.Mutex
-	psidtsLastAt = map[int64]time.Time{}
+	psidtsMu           sync.Mutex
+	psidtsLastAt       = map[int64]time.Time{}
+	accountRotateMapMu sync.Mutex
+	accountRotateMus   = map[int64]*sync.Mutex{}
 )
+
+func rotateAccountLock(id int64) func() {
+	accountRotateMapMu.Lock()
+	mu := accountRotateMus[id]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		accountRotateMus[id] = mu
+	}
+	accountRotateMapMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
 
 // 页面里形如：init('4162200486104360679', 658.0, 0.0, 0.0, 600.0)
 // 第一个参数是这个会话的标识，最后一个是下次轮转的间隔秒数。
@@ -61,6 +75,13 @@ var rotateInitRe = regexp.MustCompile(`init\('([^']{4,64})'\s*,\s*([0-9.]+)\s*,[
 // rotateAccount 给一个账号做一次保活：先刷 1PSIDTS，再刷 SIDCC。
 // 返回服务端建议的下次间隔，以及这一轮实际刷新的 cookie 名。
 func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
+	if a.ID > 0 {
+		unlock := rotateAccountLock(a.ID)
+		defer unlock()
+		if fresh := accountByID(a.ID); fresh != nil {
+			a = *fresh
+		}
+	}
 	proxyURL := ""
 	if a.ProxyID > 0 {
 		proxyURL = proxyURLByID(a.ProxyID)

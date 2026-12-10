@@ -96,8 +96,9 @@ type RuntimeConfig struct {
 const runtimeConfigKey = "runtime_config"
 
 var (
-	rtMu  sync.RWMutex
-	rtVal RuntimeConfig
+	rtMu      sync.RWMutex
+	rtVal     RuntimeConfig
+	saveCfgMu sync.Mutex
 )
 
 // initRuntimeConfig 用启动配置做基线，再把面板改过的值盖上去。
@@ -220,6 +221,8 @@ func validateRuntimeConfig(c RuntimeConfig) error {
 
 // saveRuntimeConfig 校验并持久化，成功后立刻生效。
 func saveRuntimeConfig(next RuntimeConfig) error {
+	saveCfgMu.Lock()
+	defer saveCfgMu.Unlock()
 	if err := validateRuntimeConfig(next); err != nil {
 		return err
 	}

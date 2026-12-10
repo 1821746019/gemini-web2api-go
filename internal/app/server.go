@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -131,9 +132,25 @@ func rejectUnsupported(req map[string]interface{}, messages []map[string]interfa
 	return nil
 }
 
+func apiCallErrorStatus(err error) int {
+	switch err.(type) {
+	case *ModelDowngradedError, *RateLimitError:
+		return 429
+	case *PromptTooLongError, *attachmentInputError:
+		return 400
+	default:
+		return 502
+	}
+}
+
 func callGemini(prompt, latest string, mc ModelConfig, tools []map[string]interface{},
 	images []pendingUpload, onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
-	res, err := streamGenerateWithFiles(prompt, latest, mc, images, onDelta, onReasoning)
+	return callGeminiCtx(context.Background(), prompt, latest, mc, tools, images, onDelta, onReasoning)
+}
+
+func callGeminiCtx(ctx context.Context, prompt, latest string, mc ModelConfig, tools []map[string]interface{},
+	images []pendingUpload, onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
+	res, err := streamGenerateWithFilesCtx(ctx, prompt, latest, mc, images, onDelta, onReasoning)
 	if err != nil {
 		// res 非 nil：失败时它只带归属（哪个号 / 哪个出口），给 recordRequest 用
 		return "", nil, res, err
@@ -294,7 +311,13 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 图片先解出来带着，真正上传要等挑完账号和出口（见 streamGenerate）。
 	multiTurn := useMultiTurn(modelCfg, messages)
 	var images []pendingUpload
-	if !multiTurn {
+	if multiTurn {
+		if err := validateImageSources(messages); err != nil {
+			writeJSON(w, 400, map[string]interface{}{"error": map[string]string{
+				"message": err.Error(), "type": "invalid_request_error"}})
+			return
+		}
+	} else {
 		images, err = collectImages(messages, "")
 		if err != nil {
 			writeJSON(w, 400, map[string]interface{}{"error": map[string]string{
@@ -345,15 +368,12 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 多轮：按历史前缀识别续接，命中就只发新消息、历史留服务端。带 tools 也走这条。
 		text, toolCalls, res, err = callGeminiConv(messages, modelCfg, tools, req["tool_choice"], onDelta, onReasoning, conversationOptions{ctx: r.Context(), requestScope: conversationRequestScope(r, getStr(req, "prompt_cache_key"), getStr(req, "user"))})
 	} else {
-		text, toolCalls, res, err = callGemini(prompt, latest, modelCfg, tools, images, onDelta, onReasoning)
+		text, toolCalls, res, err = callGeminiCtx(r.Context(), prompt, latest, modelCfg, tools, images, onDelta, onReasoning)
 	}
 	ka.Stop() // 之后的收尾回到单 goroutine 写；Started() 也要在保活停下后再看
 	if err != nil {
 		mde, downgraded := err.(*ModelDowngradedError)
-		status := 502
-		if downgraded {
-			status = 429
-		}
+		status := apiCallErrorStatus(err)
 		recordRequest("chat.completions", modelName, prompt, "", res, status, err.Error(), stream)
 		if sse != nil && sse.Started() {
 			sse.Fail(err) // 已经开流，HTTP 状态码改不了了
@@ -544,7 +564,13 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 
 	multiTurn := useMultiTurn(modelCfg, messages)
 	var images []pendingUpload
-	if !multiTurn {
+	if multiTurn {
+		if err := validateImageSources(messages); err != nil {
+			writeJSON(w, 400, map[string]interface{}{"error": map[string]string{
+				"message": err.Error(), "type": "invalid_request_error"}})
+			return
+		}
+	} else {
 		images, err = collectImages(messages, "")
 		if err != nil {
 			writeJSON(w, 400, map[string]interface{}{"error": map[string]string{
@@ -658,15 +684,12 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 	if multiTurn {
 		text, toolCalls, res, err = callGeminiConv(messages, modelCfg, tools, req["tool_choice"], onDelta, nil, conversationOptions{ctx: r.Context(), requestScope: conversationRequestScope(r, getStr(req, "prompt_cache_key"), getStr(req, "user"))})
 	} else {
-		text, toolCalls, res, err = callGemini(prompt, latest, modelCfg, tools, images, onDelta, nil)
+		text, toolCalls, res, err = callGeminiCtx(r.Context(), prompt, latest, modelCfg, tools, images, onDelta, nil)
 	}
 	ka.Stop()
 	if err != nil {
 		mde, downgraded := err.(*ModelDowngradedError)
-		status := 502
-		if downgraded {
-			status = 429
-		}
+		status := apiCallErrorStatus(err)
 		recordRequest("responses", modelName, prompt, "", res, status, err.Error(), stream)
 		if stream {
 			errObj := map[string]string{"message": err.Error()}

@@ -4,7 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -223,5 +227,63 @@ func TestConfiguredRotateInterval(t *testing.T) {
 	}()
 	if got := configuredRotateInterval(); got != 25*time.Minute {
 		t.Fatalf("got %s, want 25m", got)
+	}
+}
+
+func TestRotateAccountSerializesConcurrent1PSIDTSAndPreservesNewestCookie(t *testing.T) {
+	const initial = "SAPISID=sap; __Secure-1PSID=psid; __Secure-1PSIDTS=oldts; SIDCC=olds"
+	id, err := accountAdd("concurrent-rotate", initial, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = accountDelete(id)
+		psidtsMu.Lock()
+		delete(psidtsLastAt, id)
+		psidtsMu.Unlock()
+	})
+
+	var psidtsPosts atomic.Int32
+	proxy := withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+		hdr := make(http.Header)
+		var body string
+		switch {
+		case r.Method == "POST" && strings.Contains(r.URL.Path, "/RotateCookies"):
+			raw, _ := io.ReadAll(r.Body)
+			if string(raw) == rotate1PSIDTSBody {
+				n := psidtsPosts.Add(1)
+				time.Sleep(15 * time.Millisecond)
+				hdr.Add("Set-Cookie", fmt.Sprintf("__Secure-1PSIDTS=ts_%d; Domain=.google.com; Secure", n))
+			} else {
+				hdr.Add("Set-Cookie", "SIDCC=sidcc_fresh; Domain=.google.com; Secure")
+			}
+			body = ")]}'\n[]"
+		case r.Method == "GET" && strings.Contains(r.URL.Path, "/RotateCookiesPage"):
+			body = `init('123456', 658.0, 0.0, 0.0, 600.0)`
+		default:
+			return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+		return &http.Response{StatusCode: 200, Header: hdr, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	bindAccountProxy(id, 99901202)
+	_ = proxy
+
+	acct := *accountByID(id)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, _ = rotateAccount(acct)
+		}()
+	}
+	wg.Wait()
+
+	if got := psidtsPosts.Load(); got != 1 {
+		t.Fatalf("concurrent rotateAccount fired %d 1PSIDTS POSTs, want 1", got)
+	}
+	updated := accountByID(id)
+	if updated == nil || !strings.Contains(updated.Cookie, "__Secure-1PSIDTS=ts_1") {
+		t.Fatalf("newest 1PSIDTS was lost or clobbered: %+v", updated)
 	}
 }

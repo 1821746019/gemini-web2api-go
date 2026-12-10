@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 )
 
@@ -138,12 +139,7 @@ func normalizeConversationMessages(messages []map[string]interface{}) []map[stri
 }
 
 func isConversationImage(part map[string]interface{}) bool {
-	switch getStr(part, "type") {
-	case "image_url", "input_image":
-		return true
-	default:
-		return false
-	}
+	return strings.TrimSpace(imageSource(part)) != ""
 }
 
 func hasConversationImage(content interface{}) bool {
@@ -202,6 +198,122 @@ func convScopeKey(mc ModelConfig, tools []map[string]interface{}, choice interfa
 	return hashStr(string(b))
 }
 
+var (
+	ephemeralMetadataRe    = regexp.MustCompile(`(?s)(\n?)[ \t]*<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>[ \t]*(\n?)`)
+	ephemeralSettingsRe    = regexp.MustCompile(`(?s)(\n?)[ \t]*<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>[ \t]*(\n?)`)
+	sessionConvIDLineRe    = regexp.MustCompile(`(?m)^(\s*Conversation ID:\s*).+$`)
+	sessionArtifactLineRe  = regexp.MustCompile(`(?m)^(\s*Artifact Directory Path:\s*).+$`)
+	sessionWorkdirLineRe   = regexp.MustCompile(`(?m)^(\s*Command Working Directory:\s*).+$`)
+	sessionLocalTimeLineRe = regexp.MustCompile(`(?m)^(\s*The current local time is:\s*).+$`)
+	sessionWorkspacesBlkRe = regexp.MustCompile(`(?m)^(\s*Active Workspaces:\r?\n)(?:[ \t]*-[^\r\n]*(?:\r?\n|$))+`)
+)
+
+func stripEphemeralBlock(s string, re *regexp.Regexp) string {
+	for {
+		loc := re.FindStringSubmatchIndex(s)
+		if loc == nil {
+			return s
+		}
+		leadNL := s[loc[2]:loc[3]] == "\n"
+		trailNL := s[loc[4]:loc[5]] == "\n"
+		repl := ""
+		if leadNL && trailNL {
+			repl = "\n"
+		}
+		s = s[:loc[0]] + repl + s[loc[1]:]
+	}
+}
+
+// normalizeSystemForPrefix strips session-scoped volatile fields (such as Conversation ID,
+// Artifact Directory Path, workspace/workdir paths, and timestamps) from system prompts so
+// forked or rewound sessions of the same agent still match the parent's conversation prefix.
+func normalizeSystemForPrefix(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = stripEphemeralBlock(s, ephemeralMetadataRe)
+	s = stripEphemeralBlock(s, ephemeralSettingsRe)
+	s = sessionConvIDLineRe.ReplaceAllString(s, "${1}<session>")
+	s = sessionArtifactLineRe.ReplaceAllString(s, "${1}<session>")
+	s = sessionWorkdirLineRe.ReplaceAllString(s, "${1}<session>")
+	s = sessionLocalTimeLineRe.ReplaceAllString(s, "${1}<time>")
+	s = sessionWorkspacesBlkRe.ReplaceAllString(s, "${1}- <workspace>\n")
+	return strings.TrimSpace(s)
+}
+
+// normalizeUserForPrefix removes ephemeral metadata blocks that clients may inject or omit
+// when replaying historical user turns across forks or rewinds.
+func normalizeUserForPrefix(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = stripEphemeralBlock(s, ephemeralMetadataRe)
+	s = stripEphemeralBlock(s, ephemeralSettingsRe)
+	return strings.TrimSpace(s)
+}
+
+// extractSessionMeta extracts the session-scoped path/ID blocks that normalizeSystemForPrefix
+// masks out, keeping only a tiny summary (~200B) in convState instead of the full system prompt.
+func extractSessionMeta(messages []map[string]interface{}) string {
+	var parts []string
+	for _, m := range messages {
+		if getStr(m, "role") == "system" {
+			if c := contentToString(m["content"]); c != "" {
+				parts = append(parts, c)
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(systemSessionLines(strings.Join(parts, "\n\n")), "\n\n")
+}
+
+// systemSessionLines extracts the session-scoped path/ID blocks that normalizeSystemForPrefix
+// masks out, so a forked/rewound continuation can notify the model if they changed.
+func systemSessionLines(sys string) []string {
+	sys = strings.ReplaceAll(sys, "\r\n", "\n")
+	var blocks []string
+	for _, re := range []*regexp.Regexp{sessionConvIDLineRe, sessionArtifactLineRe, sessionWorkdirLineRe} {
+		for _, m := range re.FindAllString(sys, -1) {
+			blocks = append(blocks, strings.TrimSpace(m))
+		}
+	}
+	for _, m := range sessionWorkspacesBlkRe.FindAllString(sys, -1) {
+		blocks = append(blocks, strings.TrimSpace(m))
+	}
+	return blocks
+}
+
+// systemContextDiff returns a compact update notice when a forked or rewound session
+// changes session-scoped metadata (Conversation ID, Artifact Directory Path, workspace)
+// relative to the parent conversation's saved session metadata.
+func systemContextDiff(prevMeta, currMeta string) string {
+	if prevMeta == "" || currMeta == "" || prevMeta == currMeta {
+		return ""
+	}
+	prevBlocks := strings.Split(prevMeta, "\n\n")
+	currBlocks := strings.Split(currMeta, "\n\n")
+	prevSet := make(map[string]bool, len(prevBlocks))
+	for _, b := range prevBlocks {
+		if b != "" {
+			prevSet[b] = true
+		}
+	}
+	var changed []string
+	for _, b := range currBlocks {
+		if b != "" && !prevSet[b] {
+			changed = append(changed, b)
+		}
+	}
+	if len(changed) == 0 {
+		return ""
+	}
+	return "[System context update]:\n" + strings.Join(changed, "\n")
+}
+
 // Incremental hashing is linear in history size, even with many new messages.
 // JSON frames preserve message boundaries even when text contains separators.
 func convPrefixKeys(messages []map[string]interface{}, scope string, normalizeToolIDs ...bool) []string {
@@ -213,12 +325,12 @@ func convPrefixKeys(messages []map[string]interface{}, scope string, normalizeTo
 		messages = conversationWithoutWireIDs(messages)
 	}
 	for _, m := range messages {
-		frame := m
+		frame := make(map[string]interface{}, len(m)+1)
+		for k, v := range m {
+			frame[k] = v
+		}
+		var text string
 		if parts, ok := m["content"].([]interface{}); ok {
-			frame = make(map[string]interface{}, len(m))
-			for k, v := range m {
-				frame[k] = v
-			}
 			var images []string
 			for _, raw := range parts {
 				part, _ := raw.(map[string]interface{})
@@ -227,9 +339,20 @@ func convPrefixKeys(messages []map[string]interface{}, scope string, normalizeTo
 					images = append(images, hashStr(string(payload)))
 				}
 			}
-			frame["content"] = contentToString(parts)
+			text = contentToString(parts)
 			frame["images"] = images
+		} else {
+			text = contentToString(m["content"])
 		}
+		switch getStr(m, "role") {
+		case "system":
+			text = normalizeSystemForPrefix(text)
+		case "user", "":
+			text = normalizeUserForPrefix(text)
+		case "assistant":
+			text = strings.TrimSpace(text)
+		}
+		frame["content"] = text
 		b, _ := json.Marshal(frame)
 		h.Write(b)
 		h.Write([]byte{'\n'})
