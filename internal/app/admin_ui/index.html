@@ -1080,6 +1080,8 @@ const RT_GROUPS = [
   {
     title: '会话与账号',
     fields: [
+      { k: 'rotate_interval_min', label: 'Cookie 保活间隔（分钟）', type: 'int', min: 0, max: 1440,
+        hint: '后台定时保活间隔，默认 20。浏览器扩展近期已同步时自动跳过服务端 SIDCC 轮转以避免 429；0=关闭后台自动保活' },
       { k: 'auto_delete_conversation', label: '自动删网页会话', type: 'bool',
         hint: '出完结果（或多轮会话过期/淘汰后）自动删掉 gemini.google.com 上留下的会话，免得登录号里堆一堆。只登录态生效，异步 best-effort，删失败不影响响应。默认开' },
       { k: 'temporary_chat', label: '临时对话', type: 'bool',

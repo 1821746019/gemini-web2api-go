@@ -174,3 +174,54 @@ func TestRotateErrIsAuth(t *testing.T) {
 		t.Error("nil 不算")
 	}
 }
+
+func TestSIDCCExponentialBackoffAndReset(t *testing.T) {
+	const id int64 = 987655
+	defer resetSIDCCBackoff(id)
+	resetSIDCCBackoff(id)
+
+	want := []time.Duration{
+		10 * time.Minute,
+		30 * time.Minute,
+		1 * time.Hour,
+		2 * time.Hour,
+		6 * time.Hour,
+		6 * time.Hour,
+	}
+	for i, w := range want {
+		if got := noteSIDCCRateLimited(id, 10*time.Minute); got != w {
+			t.Fatalf("streak %d: got %s, want %s", i+1, got, w)
+		}
+	}
+	// Extension sync resets backoff and marks recent sync.
+	noteExtensionSync(id)
+	defer func() {
+		extSyncMu.Lock()
+		delete(extSyncLastAt, id)
+		extSyncMu.Unlock()
+	}()
+	if left := sidccBackoffLeft(id); left != 0 {
+		t.Fatalf("extension sync should reset SIDCC backoff, got %s", left)
+	}
+	if !extensionSyncedWithin(id, 20*time.Minute) {
+		t.Fatal("expected account to be marked as recently synced by extension")
+	}
+	if got := noteSIDCCRateLimited(id, 10*time.Minute); got != 10*time.Minute {
+		t.Fatalf("after reset first streak should be 10m, got %s", got)
+	}
+}
+
+func TestConfiguredRotateInterval(t *testing.T) {
+	rtMu.Lock()
+	prev := rtVal.RotateIntervalMin
+	rtVal.RotateIntervalMin = 25
+	rtMu.Unlock()
+	defer func() {
+		rtMu.Lock()
+		rtVal.RotateIntervalMin = prev
+		rtMu.Unlock()
+	}()
+	if got := configuredRotateInterval(); got != 25*time.Minute {
+		t.Fatalf("got %s, want 25m", got)
+	}
+}

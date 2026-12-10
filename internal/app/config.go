@@ -77,6 +77,8 @@ type Config struct {
 	// 重试。0 = 关（默认）。总超时（request_timeout_sec）管不到"首字节到了但之后挂着"，
 	// 这个补那个缺口。只老协议（StreamGenerate）生效，见 gemini.go 的 readBodyWithIdle。
 	StreamIdleTimeoutSec int `json:"stream_idle_timeout_sec"`
+	// Cookie 后台保活间隔（分钟），0 = 关闭后台自动保活。默认 20。
+	RotateIntervalMin int `json:"rotate_interval_min"`
 }
 
 var (
@@ -125,6 +127,7 @@ func defaultConfig() Config {
 		FirefoxFingerprint:     false,
 		StrictModel:            false,
 		StrictModelCooldownMin: 300,
+		RotateIntervalMin:      20,
 	}
 }
 

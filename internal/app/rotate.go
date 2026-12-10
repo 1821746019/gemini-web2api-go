@@ -36,8 +36,8 @@ const (
 	rotatePostURL = "https://accounts.google.com/RotateCookies"
 	// og_pid 是产品标识，Gemini 固定 658；它既作为上面页面的 query，也回显在页面里。
 	rotateProductID = 658
-	// 服务端没给出间隔时的兜底值。
-	defaultRotateInterval = 10 * time.Minute
+	// 服务端没给出间隔或未配置时的兜底值。
+	defaultRotateInterval = 20 * time.Minute
 	// 启动后尽快刷一次：导入时 cookie 可能已经快到期，干等 10 分钟会直接过期。
 	firstRotateDelay = 15 * time.Second
 	// 哨兵 payload。前导零是故意的，见文件头。
@@ -69,7 +69,7 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
 	cookie := a.Cookie
 	var names []string
 	var psidtsErr, sidccErr error
-	interval := defaultRotateInterval
+	interval := configuredRotateInterval()
 
 	c2, n, err := tryRotate1PSIDTS(a.ID, cookie, proxyURL)
 	if err != nil {
@@ -80,7 +80,13 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
 		names = append(names, n...)
 	}
 
-	if left := sidccBackoffLeft(a.ID); left > 0 {
+	skipWindow := interval
+	if skipWindow < 15*time.Minute {
+		skipWindow = 15 * time.Minute
+	}
+	if extensionSyncedWithin(a.ID, skipWindow) {
+		// 浏览器扩展近期已推送最新 cookie，由浏览器自身维持 SIDCC，跳过服务端 SIDCC 轮转避免 429。
+	} else if left := sidccBackoffLeft(a.ID); left > 0 {
 		// 不发请求。记成错误，只在 1PSIDTS 也没刷到时才返回，面板按钮据此不显示「保活成功」。
 		sidccErr = fmt.Errorf("SIDCC 保活被限流，%s 后再试", left.Round(time.Second))
 	} else {
@@ -89,16 +95,17 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
 		switch {
 		case errors.As(err, &rl):
 			sidccErr = err
-			noteSIDCCBackoff(a.ID, rl.RetryAfter)
-			logf("[rotate] 账号 #%d SIDCC 保活被限流（RotateCookies 429），%s 内不再请求",
-				a.ID, rl.RetryAfter)
+			wait := noteSIDCCRateLimited(a.ID, rl.RetryAfter)
+			logf("[rotate] 账号 #%d SIDCC 保活被限流（RotateCookies 429），退避 %s 内不再请求",
+				a.ID, wait)
 		case err != nil:
 			sidccErr = err
 			logf("[rotate] 账号 #%d SIDCC 保活失败: %v", a.ID, err)
 		default:
+			resetSIDCCBackoff(a.ID)
 			cookie = c3
 			names = append(names, n2...)
-			if iv > 0 {
+			if iv > interval {
 				interval = iv
 			}
 		}
@@ -247,15 +254,73 @@ func rotateRetryAfter(body []byte) time.Duration {
 	return defaultRotateInterval
 }
 
+var sidccBackoffSchedule = []time.Duration{
+	10 * time.Minute,
+	30 * time.Minute,
+	1 * time.Hour,
+	2 * time.Hour,
+	6 * time.Hour,
+}
+
 var (
-	sidccMu       sync.Mutex
-	sidccResumeAt = map[int64]time.Time{}
+	sidccMu         sync.Mutex
+	sidccResumeAt   = map[int64]time.Time{}
+	sidccFailStreak = map[int64]int{}
+	extSyncMu       sync.Mutex
+	extSyncLastAt   = map[int64]time.Time{}
 )
+
+func configuredRotateInterval() time.Duration {
+	if m := rtCfg().RotateIntervalMin; m > 0 {
+		return time.Duration(m) * time.Minute
+	}
+	return defaultRotateInterval
+}
 
 func noteSIDCCBackoff(id int64, d time.Duration) {
 	sidccMu.Lock()
 	sidccResumeAt[id] = time.Now().Add(d)
 	sidccMu.Unlock()
+}
+
+// noteSIDCCRateLimited applies exponential backoff on repeated SIDCC 429s
+// (10m -> 30m -> 1h -> 2h -> 6h), respecting any longer server RetryAfter.
+func noteSIDCCRateLimited(id int64, serverRetryAfter time.Duration) time.Duration {
+	sidccMu.Lock()
+	defer sidccMu.Unlock()
+	streak := sidccFailStreak[id] + 1
+	sidccFailStreak[id] = streak
+	idx := streak - 1
+	if idx >= len(sidccBackoffSchedule) {
+		idx = len(sidccBackoffSchedule) - 1
+	}
+	d := sidccBackoffSchedule[idx]
+	if serverRetryAfter > d {
+		d = serverRetryAfter
+	}
+	sidccResumeAt[id] = time.Now().Add(d)
+	return d
+}
+
+func resetSIDCCBackoff(id int64) {
+	sidccMu.Lock()
+	delete(sidccResumeAt, id)
+	delete(sidccFailStreak, id)
+	sidccMu.Unlock()
+}
+
+func noteExtensionSync(id int64) {
+	extSyncMu.Lock()
+	extSyncLastAt[id] = time.Now()
+	extSyncMu.Unlock()
+	resetSIDCCBackoff(id)
+}
+
+func extensionSyncedWithin(id int64, window time.Duration) bool {
+	extSyncMu.Lock()
+	last := extSyncLastAt[id]
+	extSyncMu.Unlock()
+	return !last.IsZero() && time.Since(last) < window
 }
 
 // sidccBackoffLeft 返回还要等多久，不在退避中返回 0。
@@ -430,7 +495,10 @@ func rotateDo(method, url string, headers map[string]string, body []byte, proxyU
 // 跟面板「检测」同一个判据）：没有 SNlM0e 才记失败，连续 3 次自动停用；页面正常
 // 就清零。之前保活 401 一概不管，死号一直显示健康、继续被挑中（#106）。
 func rotateAllAccounts() time.Duration {
-	next := defaultRotateInterval
+	if rtCfg().RotateIntervalMin == 0 {
+		return time.Minute
+	}
+	next := configuredRotateInterval()
 	for _, a := range accountList() {
 		if a.Status != "enabled" {
 			continue
@@ -445,7 +513,7 @@ func rotateAllAccounts() time.Duration {
 			}
 			continue
 		}
-		if iv > 0 {
+		if iv > next {
 			next = iv
 		}
 	}

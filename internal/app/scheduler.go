@@ -5,6 +5,22 @@ import (
 	"time"
 )
 
+var rotateIntervalCh = make(chan struct{}, 1)
+
+func notifyRotateIntervalChanged() {
+	select {
+	case rotateIntervalCh <- struct{}{}:
+	default:
+	}
+}
+
+func nextRotateDelay() time.Duration {
+	if rtCfg().RotateIntervalMin == 0 {
+		return time.Minute
+	}
+	return configuredRotateInterval()
+}
+
 // startScheduler kicks off background loops:
 //  1. hourly aggregation: rolls up requests in the previous closed hour bucket
 //  2. daily aggregation: rolls up the previous closed day bucket
@@ -43,6 +59,14 @@ func startScheduler() {
 				loadProxies()
 			case <-rotate.C:
 				rotate.Reset(rotateAllAccounts())
+			case <-rotateIntervalCh:
+				if !rotate.Stop() {
+					select {
+					case <-rotate.C:
+					default:
+					}
+				}
+				rotate.Reset(nextRotateDelay())
 			}
 		}
 	}()

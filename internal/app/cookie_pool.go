@@ -879,10 +879,12 @@ func accountSync(label string, authuser int, cookie string) (accountSyncResult, 
 				return accountSyncResult{}, err
 			}
 		}
+		noteExtensionSync(id)
 		return accountSyncResult{ID: id, Action: "added"}, nil
 	}
 
 	if hit.Cookie == c && hit.FailCount == 0 {
+		noteExtensionSync(hit.ID)
 		return accountSyncResult{ID: hit.ID, Action: "unchanged"}, nil
 	}
 	reenable := hit.Status == "disabled" && hit.FailCount >= maxCookieAuthFailures
@@ -895,6 +897,7 @@ func accountSync(label string, authuser int, cookie string) (accountSyncResult, 
 		c, status, hit.ID); err != nil {
 		return accountSyncResult{}, err
 	}
+	noteExtensionSync(hit.ID)
 	if reenable {
 		logf("[cookie] 账号 #%d 收到新 cookie，已从自动停用中恢复", hit.ID)
 	}

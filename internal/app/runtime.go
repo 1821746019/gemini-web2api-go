@@ -87,6 +87,8 @@ type RuntimeConfig struct {
 	// 之后 200 多秒一个 chunk 不来"落在它的射程之外；这个盯帧间间隔，补那个缺口。掐断当
 	// 瞬时错误重试（像空响应 1155），重发通常就拿到内容。只老协议生效，见 readBodyWithIdle。
 	StreamIdleTimeoutSec int `json:"stream_idle_timeout_sec"`
+	// Cookie 后台保活间隔（分钟），0 = 关闭后台自动保活。默认 20。
+	RotateIntervalMin int `json:"rotate_interval_min"`
 }
 
 const runtimeConfigKey = "runtime_config"
@@ -131,6 +133,7 @@ func initRuntimeConfig() {
 		StrictModelCooldownMin: cfg.StrictModelCooldownMin,
 		StreamKeepaliveSec:     cfg.StreamKeepaliveSec,
 		StreamIdleTimeoutSec:   cfg.StreamIdleTimeoutSec,
+		RotateIntervalMin:      cfg.RotateIntervalMin,
 	}
 	replaceRetiredDefault(&base)
 	if raw := kvGet(runtimeConfigKey); raw != "" {
@@ -193,6 +196,7 @@ func validateRuntimeConfig(c RuntimeConfig) error {
 		{"strict_model_cooldown_min", c.StrictModelCooldownMin, 0, 10080},
 		{"stream_keepalive_sec", c.StreamKeepaliveSec, 0, 300},
 		{"stream_idle_timeout_sec", c.StreamIdleTimeoutSec, 0, 600},
+		{"rotate_interval_min", c.RotateIntervalMin, 0, 1440},
 	} {
 		if r.v < r.min || r.v > r.max {
 			return fmt.Errorf("%s=%d 超出允许范围 [%d, %d]", r.name, r.v, r.min, r.max)
@@ -223,8 +227,12 @@ func saveRuntimeConfig(next RuntimeConfig) error {
 		return err
 	}
 	rtMu.Lock()
+	prevRotate := rtVal.RotateIntervalMin
 	rtVal = next
 	rtMu.Unlock()
+	if next.RotateIntervalMin != prevRotate {
+		notifyRotateIntervalChanged()
+	}
 	logf("[config] 运行时配置已更新")
 	return nil
 }
