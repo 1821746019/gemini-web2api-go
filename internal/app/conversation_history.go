@@ -208,11 +208,11 @@ func convScopeKey(mc ModelConfig, tools []map[string]interface{}, choice interfa
 }
 
 var (
-	ephemeralMetadataRe    = regexp.MustCompile(`(?s)(\n?)[ \t]*<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>[ \t]*(\n?)`)
-	ephemeralSettingsRe    = regexp.MustCompile(`(?s)(\n?)[ \t]*<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>[ \t]*(\n?)`)
-	sessionConvIDLineRe    = regexp.MustCompile(`(?m)^(\s*Conversation ID:\s*).+$`)
-	sessionArtifactLineRe  = regexp.MustCompile(`(?m)^(\s*Artifact Directory Path:\s*).+$`)
-	sessionWorkdirLineRe   = regexp.MustCompile(`(?m)^(\s*Command Working Directory:\s*).+$`)
+	ephemeralMetadataRe       = regexp.MustCompile(`(?s)(\n?)[ \t]*<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>[ \t]*(\n?)`)
+	ephemeralSettingsRe       = regexp.MustCompile(`(?s)(\n?)[ \t]*<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>[ \t]*(\n?)`)
+	sessionConvIDLineRe       = regexp.MustCompile(`(?m)^(\s*Conversation ID:\s*).+$`)
+	sessionArtifactLineRe     = regexp.MustCompile(`(?m)^(\s*Artifact Directory Path:\s*).+$`)
+	sessionWorkdirLineRe      = regexp.MustCompile(`(?m)^(\s*Command Working Directory:\s*).+$`)
 	sessionLocalTimeLineRe = regexp.MustCompile(`(?m)^(\s*The current local time is:\s*).+$`)
 	sessionWorkspacesBlkRe = regexp.MustCompile(`(?m)^(\s*Active Workspaces:\r?\n)(?:[ \t]*-[^\r\n]*(?:\r?\n|$))+`)
 )

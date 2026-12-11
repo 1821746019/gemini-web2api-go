@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -665,8 +666,8 @@ func TestCallGeminiConvPreUpstreamAndCancelRecovery(t *testing.T) {
 		if _, _, _, err := callGeminiConv(steer, mc, tools, "auto", nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		if !archivedSeen || !strings.Contains(prompts[2], "[System reminder]") {
-			t.Fatalf("expected archived branch + tool reminder on steer, archived=%v prompt=%q", archivedSeen, prompts[2])
+		if !archivedSeen || strings.Contains(prompts[2], "[System reminder]") || prompts[2] != "steer now" {
+			t.Fatalf("expected archived branch without continuation reminder on steer, archived=%v prompt=%q", archivedSeen, prompts[2])
 		}
 	})
 	t.Run("steer-waits-for-canceled-flight-to-archive", func(t *testing.T) {
@@ -1291,5 +1292,631 @@ func TestPrepareContextFileDeduplicatesInlinedTailAndToolReminder(t *testing.T) 
 	}
 	if strings.Contains(uploaded, toolFormatReminder) || !strings.Contains(inlinePrompt2, toolFormatReminder) {
 		t.Fatalf("toolFormatReminder should appear only in inline prompt, not duplicated in message.txt")
+	}
+}
+
+func TestHermesBackgroundSkillReviewSharesMainSessionAndResumesUserMsg3(t *testing.T) {
+	resetConversationTestState(t)
+	seedConversationTestLogin(t, "hermes-sidecar")
+	rtMu.Lock()
+	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.BranchKeepTaskSession = true, false, true
+	rtMu.Unlock()
+
+	var sentCIDs []string
+	var sentRIDs []string
+	var sentPrompts []string
+	seq := 0
+	stubConversationTestTurn(t, func(prompt string, _ ModelConfig, st *convState) (*StreamResult, error) {
+		seq++
+		sentPrompts = append(sentPrompts, prompt)
+		sentCIDs = append(sentCIDs, st.cid)
+		sentRIDs = append(sentRIDs, st.rid)
+		if st.cid == "" {
+			st.cid = "c_main"
+		}
+		st.taskSession = true
+		rid := fmt.Sprintf("r_%d", seq)
+		rcid := fmt.Sprintf("rc_%d", seq)
+		st.rid, st.rcid = rid, rcid
+		st.turn++
+		var reply string
+		switch seq {
+		case 1:
+			reply = "Res1"
+		case 2:
+			reply = "Res2"
+		case 3:
+			reply = "```tool_call\n{\"name\":\"skill_view\",\"arguments\":{\"name\":\"go-test\"}}\n```"
+		case 4:
+			reply = "Updated skill go-test."
+		case 5:
+			reply = "Res3"
+		default:
+			reply = "Nothing to save."
+		}
+		return &StreamResult{Raw: conversationTestRawWithIDs(t, reply, st.cid, rid, rcid)}, nil
+	})
+
+	tools := conversationTestTools()
+	mc := Models["gemini-4-neon"]
+
+	// Main turns 1 & 2
+	h1 := []map[string]interface{}{{"role": "user", "content": "UserMsg1"}}
+	if _, _, _, err := callGeminiConv(h1, mc, tools, "auto", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	h2 := append(h1,
+		map[string]interface{}{"role": "assistant", "content": "Res1"},
+		map[string]interface{}{"role": "user", "content": "UserMsg2"},
+	)
+	if _, _, _, err := callGeminiConv(h2, mc, tools, "auto", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	baseAfterRes2 := append(h2, map[string]interface{}{"role": "assistant", "content": "Res2"})
+
+	// Hermes silent background skill review #1 (2 turns: tool_call + final summary)
+	reviewPrompt := "Review the conversation above and update the skill library.\n\n" +
+		strings.Repeat("Detailed rubric line.\n", 80) +
+		"You can only call skill management tools. Other tools will be denied at runtime — do not attempt them."
+	rev1 := append(append([]map[string]interface{}{}, baseAfterRes2...),
+		map[string]interface{}{"role": "user", "content": reviewPrompt},
+	)
+	_, calls, _, err := callGeminiConv(rev1, mc, tools, "auto", nil, nil)
+	if err != nil || len(calls) != 1 || calls[0].Function.Name != "skill_view" {
+		t.Fatalf("review turn 1 failed: calls=%+v err=%v", calls, err)
+	}
+	rev2 := append(append([]map[string]interface{}{}, rev1...),
+		map[string]interface{}{"role": "assistant", "content": "", "tool_calls": conversationCallMaps(calls)},
+		map[string]interface{}{"role": "tool", "name": "skill_view", "tool_call_id": calls[0].ID, "content": "skill body"},
+	)
+	if _, _, _, err := callGeminiConv(rev2, mc, tools, "auto", nil, nil); err != nil {
+		t.Fatalf("review turn 2 failed: %v", err)
+	}
+
+	// User continues main conversation with UserMsg3 (no review messages in history)
+	h3 := append(append([]map[string]interface{}{}, baseAfterRes2...),
+		map[string]interface{}{"role": "user", "content": "UserMsg3"},
+	)
+	text3, _, _, err := callGeminiConv(h3, mc, tools, "auto", nil, nil)
+	if err != nil || text3 != "Res3" {
+		t.Fatalf("UserMsg3 failed: text=%q err=%v", text3, err)
+	}
+	baseAfterRes3 := append(h3, map[string]interface{}{"role": "assistant", "content": "Res3"})
+
+	// Hermes silent background skill review #2 with the exact same rubric: should send compact trigger.
+	rev3 := append(append([]map[string]interface{}{}, baseAfterRes3...),
+		map[string]interface{}{"role": "user", "content": reviewPrompt},
+	)
+	if _, _, _, err := callGeminiConv(rev3, mc, tools, "auto", nil, nil); err != nil {
+		t.Fatalf("review #2 failed: %v", err)
+	}
+
+	// All 6 upstream calls must stay on the single c_main session, chaining r_1 -> r_5.
+	wantCIDs := []string{"", "c_main", "c_main", "c_main", "c_main", "c_main"}
+	wantRIDs := []string{"", "r_1", "r_2", "r_3", "r_4", "r_5"}
+	for i := range wantCIDs {
+		if sentCIDs[i] != wantCIDs[i] || sentRIDs[i] != wantRIDs[i] {
+			t.Fatalf("turn %d mismatch: got cid=%q rid=%q, want cid=%q rid=%q (all cids=%v rids=%v)",
+				i, sentCIDs[i], sentRIDs[i], wantCIDs[i], wantRIDs[i], sentCIDs, sentRIDs)
+		}
+	}
+	if !strings.HasPrefix(sentPrompts[2], `<hermes_sidecar kind="skill_review">`+"\n") || !strings.HasSuffix(sentPrompts[2], "\n</hermes_sidecar>") {
+		t.Fatalf("review prompt must be wrapped in <hermes_sidecar> tags, got %q", sentPrompts[2])
+	}
+	if strings.Contains(sentPrompts[2], "Other tools will be denied at runtime") {
+		t.Fatalf("unscoped tool restriction must be rewritten, got %q", sentPrompts[2])
+	}
+	if !strings.Contains(sentPrompts[2], `During this <hermes_sidecar kind="skill_review"> pass ONLY`) {
+		t.Fatalf("expected scoped tool restriction in review prompt, got %q", sentPrompts[2])
+	}
+	if !strings.HasPrefix(sentPrompts[4], `[System: The previous <hermes_sidecar kind="skill_review"> pass is complete.`) ||
+		!strings.HasSuffix(sentPrompts[4], "\n\nUserMsg3") ||
+		strings.Contains(sentPrompts[4], "[System reminder]") {
+		t.Fatalf("UserMsg3 should carry the deterministic sidecar closing notice without System reminder, got %q", sentPrompts[4])
+	}
+	if !strings.HasPrefix(sentPrompts[5], `<hermes_sidecar kind="skill_review">`+"\nRun another background skill_review pass") ||
+		!strings.HasSuffix(sentPrompts[5], "\n</hermes_sidecar>") {
+		t.Fatalf("second identical review should send compact trigger, got %q", sentPrompts[5])
+	}
+	if strings.Contains(sentPrompts[5], "Detailed rubric line.") || len(sentPrompts[5]) >= len(sentPrompts[2])/2 {
+		t.Fatalf("second identical review did not deduplicate rubric: len1=%d len2=%d", len(sentPrompts[2]), len(sentPrompts[5]))
+	}
+	// Completed review passes must not leave any active review/sidecar keys in convStore.
+	convMu.Lock()
+	activeCount := 0
+	sidecarCount := 0
+	for _, st := range convStore {
+		if !st.archived {
+			activeCount++
+		}
+		if st.sidecarBaseKey != "" {
+			sidecarCount++
+		}
+	}
+	convMu.Unlock()
+	if activeCount != 1 || sidecarCount != 0 {
+		t.Fatalf("expected exactly 1 active main head and 0 sidecar keys in convStore, got active=%d sidecar=%d", activeCount, sidecarCount)
+	}
+}
+
+func TestBackgroundReviewQuoteDoesNotFalseTriggerAndStaleSidecarIsDiscarded(t *testing.T) {
+	resetConversationTestState(t)
+	// Ordinary user quote mentioning the marker must not trigger background review handling.
+	if kind := detectHermesSidecar([]map[string]interface{}{
+		{"role": "user", "content": "Why does Hermes send 'Review the conversation above and update the skill library.'?"},
+	}); kind != sidecarNone {
+		t.Fatalf("ordinary user quote must not trigger detectHermesSidecar, got %q", kind)
+	}
+	// Multi-message delta must not trigger background review handling.
+	if detectHermesSidecar([]map[string]interface{}{
+		{"role": "user", "content": "hi"},
+		{"role": "user", "content": "Review the conversation above and update the skill library.\nYou can only call skill management tools. Other tools will be denied at runtime — do not attempt them."},
+	}) != sidecarNone {
+		t.Fatal("multi-message delta must not trigger detectHermesSidecar")
+	}
+	// Stale sidecar key after main thread advanced must be discarded instead of double-writing c_main.
+	convPut("base", &convState{cid: "c_main", rid: "r_user_advanced", archived: true})
+	convPut("sidecar_turn1", &convState{cid: "c_main", rid: "r_old_review", sidecarBaseKey: "base"})
+	got, prefix := convTake([]string{"sidecar_turn1", "sidecar_turn2"})
+	if got != nil || prefix != 0 {
+		t.Fatalf("stale sidecar key must be discarded when baseKey advanced/archived, got %+v prefix=%d", got, prefix)
+	}
+	convMu.Lock()
+	_, stillThere := convStore["sidecar_turn1"]
+	convMu.Unlock()
+	if stillThere {
+		t.Fatal("stale sidecar key should have been removed from convStore")
+	}
+}
+
+func TestUserMsg3WaitsForInFlightBackgroundReviewAndSupersedesOnTimeout(t *testing.T) {
+	resetConversationTestState(t)
+	seedConversationTestLogin(t, "sidecar-wait")
+	rtMu.Lock()
+	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.BranchKeepTaskSession = true, false, true
+	rtMu.Unlock()
+	oldWait := sidecarFlightWaitTimeout
+	sidecarFlightWaitTimeout = 800 * time.Millisecond
+	t.Cleanup(func() { sidecarFlightWaitTimeout = oldWait })
+
+	var mu sync.Mutex
+	var seq int
+	var callsLog []string
+	reviewStarted := make(chan struct{})
+	releaseReview := make(chan struct{})
+
+	stubConversationTestTurn(t, func(prompt string, _ ModelConfig, st *convState) (*StreamResult, error) {
+		mu.Lock()
+		seq++
+		n := seq
+		cidIn, ridIn := st.cid, st.rid
+		mu.Unlock()
+
+		if strings.HasPrefix(prompt, "<hermes_sidecar") {
+			close(reviewStarted)
+			<-releaseReview
+		}
+
+		mu.Lock()
+		if st.cid == "" {
+			st.cid = fmt.Sprintf("c_sess_%d", n)
+		}
+		st.taskSession = true
+		rid := fmt.Sprintf("r_%d", n)
+		rcid := fmt.Sprintf("rc_%d", n)
+		st.rid, st.rcid = rid, rcid
+		st.turn++
+		callsLog = append(callsLog, fmt.Sprintf("%d:%s:%s", n, cidIn, ridIn))
+		mu.Unlock()
+
+		return &StreamResult{Raw: conversationTestRawWithIDs(t, fmt.Sprintf("reply_%d", n), st.cid, rid, rcid)}, nil
+	})
+
+	tools := conversationTestTools()
+	mc := Models["gemini-4-neon"]
+	h1 := []map[string]interface{}{{"role": "user", "content": "UserMsg1"}}
+	if _, _, _, err := callGeminiConv(h1, mc, tools, "auto", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	baseAfterRes1 := append(h1, map[string]interface{}{"role": "assistant", "content": "reply_1"})
+	reviewPrompt := "Review the conversation above and update the skill library.\nYou can only call skill management tools. Other tools will be denied at runtime — do not attempt them."
+	rev1 := append(append([]map[string]interface{}{}, baseAfterRes1...),
+		map[string]interface{}{"role": "user", "content": reviewPrompt},
+	)
+
+	revDone := make(chan error, 1)
+	go func() {
+		_, _, _, err := callGeminiConv(rev1, mc, tools, "auto", nil, nil)
+		revDone <- err
+	}()
+	<-reviewStarted
+
+	// Launch UserMsg2 while review is in-flight; finish review after 320ms (>250ms old timeout).
+	userDone := make(chan error, 1)
+	go func() {
+		h2 := append(append([]map[string]interface{}{}, baseAfterRes1...),
+			map[string]interface{}{"role": "user", "content": "UserMsg2"},
+		)
+		_, _, _, err := callGeminiConv(h2, mc, tools, "auto", nil, nil)
+		userDone <- err
+	}()
+	time.Sleep(320 * time.Millisecond)
+	close(releaseReview)
+
+	if err := <-revDone; err != nil {
+		t.Fatalf("review failed: %v", err)
+	}
+	if err := <-userDone; err != nil {
+		t.Fatalf("UserMsg2 failed: %v", err)
+	}
+
+	mu.Lock()
+	gotLog := append([]string(nil), callsLog...)
+	mu.Unlock()
+	// Call 1 fresh, Call 2 review chains onto c_sess_1/r_1, Call 3 UserMsg2 waits & chains onto c_sess_1/r_2.
+	wantLog := []string{"1::", "2:c_sess_1:r_1", "3:c_sess_1:r_2"}
+	if strings.Join(gotLog, ",") != strings.Join(wantLog, ",") {
+		t.Fatalf("UserMsg2 should wait for in-flight review and share c_sess_1; got %v want %v", gotLog, wantLog)
+	}
+	// Also verify timeout-supersede path: when review exceeds sidecarFlightWaitTimeout,
+	// UserMsg3 cold-starts and the late-completing review must NOT resurrect abandoned c_main.
+	t.Run("timeout_supersedes_late_review", func(t *testing.T) {
+		resetConversationTestState(t)
+		seedConversationTestLogin(t, "sidecar-supersede")
+		rtMu.Lock()
+		rtVal.MultiTurn, rtVal.AnonFirst, rtVal.BranchKeepTaskSession = true, false, true
+		rtMu.Unlock()
+		oldWait2 := sidecarFlightWaitTimeout
+		sidecarFlightWaitTimeout = 80 * time.Millisecond
+		t.Cleanup(func() { sidecarFlightWaitTimeout = oldWait2 })
+
+		var mu2 sync.Mutex
+		var seq2 int
+		rev2Started := make(chan struct{})
+		rev2Release := make(chan struct{})
+		stubConversationTestTurn(t, func(prompt string, _ ModelConfig, st *convState) (*StreamResult, error) {
+			mu2.Lock()
+			seq2++
+			n := seq2
+			mu2.Unlock()
+			if strings.HasPrefix(prompt, "<hermes_sidecar") {
+				close(rev2Started)
+				<-rev2Release
+			}
+			mu2.Lock()
+			if st.cid == "" {
+				st.cid = fmt.Sprintf("c_0123456789abcde%d", n)
+			}
+			st.taskSession = true
+			rid, rcid := fmt.Sprintf("r_%d", n), fmt.Sprintf("rc_%d", n)
+			st.rid, st.rcid = rid, rcid
+			st.turn++
+			mu2.Unlock()
+			return &StreamResult{Raw: conversationTestRawWithIDs(t, fmt.Sprintf("r%d", n), st.cid, rid, rcid)}, nil
+		})
+
+		h1 := []map[string]interface{}{{"role": "user", "content": "U1"}}
+		if _, _, _, err := callGeminiConv(h1, mc, tools, "auto", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		base := append(h1, map[string]interface{}{"role": "assistant", "content": "r1"})
+		rev := append(append([]map[string]interface{}{}, base...),
+			map[string]interface{}{"role": "user", "content": reviewPrompt},
+		)
+		revDone2 := make(chan error, 1)
+		go func() {
+			_, _, _, err := callGeminiConv(rev, mc, tools, "auto", nil, nil)
+			revDone2 <- err
+		}()
+		<-rev2Started
+
+		// UserMsg2 times out after 80ms, marks review superseded, and starts a fresh session.
+		h2 := append(append([]map[string]interface{}{}, base...),
+			map[string]interface{}{"role": "user", "content": "U2"},
+		)
+		if _, _, _, err := callGeminiConv(h2, mc, tools, "auto", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		// Now let the superseded review finish.
+		close(rev2Release)
+		if err := <-revDone2; err != nil {
+			t.Fatal(err)
+		}
+
+		convMu.Lock()
+		activeCIDs := map[string]int{}
+		for _, st := range convStore {
+			if !st.archived {
+				activeCIDs[st.cid]++
+			}
+		}
+		convMu.Unlock()
+		if len(activeCIDs) != 1 || activeCIDs["c_0123456789abcde1"] != 0 {
+			t.Fatalf("superseded review must not resurrect abandoned c_main; activeCIDs=%v", activeCIDs)
+		}
+	})
+}
+
+func TestBackgroundReviewTurn2PostUpstreamFailureAndCancelCleanBaseKey(t *testing.T) {
+	runCase := func(t *testing.T, cancelErr bool) {
+		resetConversationTestState(t)
+		seedConversationTestLogin(t, "sidecar-fail")
+		rtMu.Lock()
+		rtVal.MultiTurn, rtVal.AnonFirst, rtVal.BranchKeepTaskSession = true, false, true
+		rtMu.Unlock()
+		var seq int
+		stubConversationTestTurn(t, func(prompt string, _ ModelConfig, st *convState) (*StreamResult, error) {
+			seq++
+			if st.cid == "" {
+				st.cid = "c_0123456789abcdef"
+				st.isLogin = true
+				st.accountID = 1
+			}
+			st.preUpstream = false
+			if seq == 3 {
+				if cancelErr {
+					return &StreamResult{}, context.Canceled
+				}
+				return &StreamResult{}, errors.New("upstream HTTP 500")
+			}
+			rid := fmt.Sprintf("r_%d", seq)
+			rcid := fmt.Sprintf("rc_%d", seq)
+			st.rid, st.rcid = rid, rcid
+			st.turn++
+			reply := "Res1"
+			if seq == 2 {
+				reply = "```tool_call\n{\"name\":\"skill_view\",\"arguments\":{\"name\":\"go\"}}\n```"
+			}
+			return &StreamResult{Raw: conversationTestRawWithIDs(t, reply, st.cid, rid, rcid)}, nil
+		})
+
+		tools := conversationTestTools()
+		mc := Models["gemini-4-neon"]
+		h1 := []map[string]interface{}{{"role": "user", "content": "UserMsg1"}}
+		if _, _, _, err := callGeminiConv(h1, mc, tools, "auto", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		base := append(h1, map[string]interface{}{"role": "assistant", "content": "Res1"})
+		rev1 := append(append([]map[string]interface{}{}, base...),
+			map[string]interface{}{"role": "user", "content": "Review the conversation above and update the skill library.\nYou can only call skill management tools. Other tools will be denied at runtime — do not attempt them."},
+		)
+		_, calls, _, err := callGeminiConv(rev1, mc, tools, "auto", nil, nil)
+		if err != nil || len(calls) != 1 {
+			t.Fatalf("rev1 failed: calls=%+v err=%v", calls, err)
+		}
+		rev2 := append(append([]map[string]interface{}{}, rev1...),
+			map[string]interface{}{"role": "assistant", "content": "", "tool_calls": conversationCallMaps(calls)},
+			map[string]interface{}{"role": "tool", "name": "skill_view", "tool_call_id": calls[0].ID, "content": "ok"},
+		)
+		if _, _, _, err := callGeminiConv(rev2, mc, tools, "auto", nil, nil); err == nil {
+			t.Fatal("expected rev2 to fail")
+		}
+
+		convMu.Lock()
+		defer convMu.Unlock()
+		for k, st := range convStore {
+			if st.sidecarBaseKey != "" {
+				t.Fatalf("leaked sidecar key %s in convStore: %+v", k, st)
+			}
+		}
+		if cancelErr {
+			if len(convStore) != 1 {
+				t.Fatalf("expected 1 archived baseKey on cancel, got %d", len(convStore))
+			}
+			for _, st := range convStore {
+				if !st.archived {
+					t.Fatalf("baseKey must be archived on post-upstream cancel, got %+v", st)
+				}
+			}
+		} else if len(convStore) != 0 {
+			t.Fatalf("expected baseKey removed on ambiguous post-upstream failure, got %d entries", len(convStore))
+		}
+	}
+	t.Run("post_upstream_500", func(t *testing.T) { runCase(t, false) })
+	t.Run("post_upstream_cancel", func(t *testing.T) { runCase(t, true) })
+}
+
+func TestUserMsgWaitsAcrossRev1ToRev2HandoffAndSupersededPreUpstreamCleansUp(t *testing.T) {
+	t.Run("waits_across_rev1_to_rev2_handoff", func(t *testing.T) {
+		resetConversationTestState(t)
+		oldWait := sidecarFlightWaitTimeout
+		sidecarFlightWaitTimeout = 800 * time.Millisecond
+		t.Cleanup(func() { sidecarFlightWaitTimeout = oldWait })
+
+		// Seed rev1 in-flight on baseKey.
+		f1 := &convFlight{cid: "c_main", done: make(chan struct{}), isSidecar: true}
+		convMu.Lock()
+		convInFlight["base"] = f1
+		convMu.Unlock()
+
+		gotCh := make(chan *convState, 1)
+		go func() {
+			got, _, _, rel := convTakeForCallWithSidecar([]string{"base", "user2"}, context.Background(), nil, nil)
+			rel()
+			gotCh <- got
+		}()
+		time.Sleep(40 * time.Millisecond)
+
+		// Atomically hand off from rev1 to rev2 in-flight on the same cid, updating baseKey to r_2.
+		f2 := &convFlight{cid: "c_main", done: make(chan struct{}), isSidecar: true}
+		convMu.Lock()
+		convStore["base"] = &convState{cid: "c_main", rid: "r_2", updated: time.Now()}
+		delete(convInFlight, "base")
+		convInFlight["rev1"] = f2
+		convMu.Unlock()
+		close(f1.done)
+
+		// Finish rev2 after 60ms, advancing baseKey to r_3.
+		time.Sleep(60 * time.Millisecond)
+		convMu.Lock()
+		convStore["base"] = &convState{cid: "c_main", rid: "r_3", updated: time.Now()}
+		delete(convInFlight, "rev1")
+		convMu.Unlock()
+		close(f2.done)
+
+		got := <-gotCh
+		if got == nil || got.cid != "c_main" || got.rid != "r_3" {
+			t.Fatalf("UserMsg must loop to wait for rev2 and receive c_main/r_3, got %+v", got)
+		}
+	})
+
+	t.Run("superseded_pre_upstream_failure_does_not_resurrect_c_main", func(t *testing.T) {
+		resetConversationTestState(t)
+		seedConversationTestLogin(t, "sidecar-sup-pre")
+		rtMu.Lock()
+		rtVal.MultiTurn, rtVal.AnonFirst, rtVal.BranchKeepTaskSession = true, false, true
+		rtMu.Unlock()
+		oldWait := sidecarFlightWaitTimeout
+		sidecarFlightWaitTimeout = 80 * time.Millisecond
+		t.Cleanup(func() { sidecarFlightWaitTimeout = oldWait })
+
+		var mu sync.Mutex
+		var seq int
+		revStarted := make(chan struct{})
+		revRelease := make(chan struct{})
+		stubConversationTestTurn(t, func(prompt string, _ ModelConfig, st *convState) (*StreamResult, error) {
+			mu.Lock()
+			seq++
+			n := seq
+			mu.Unlock()
+			if strings.HasPrefix(prompt, "<hermes_sidecar") {
+				close(revStarted)
+				<-revRelease
+				st.preUpstream = true
+				return &StreamResult{}, errors.New("pre-upstream XSRF timeout")
+			}
+			mu.Lock()
+			if st.cid == "" {
+				st.cid = fmt.Sprintf("c_0123456789abcde%d", n)
+			}
+			st.taskSession = true
+			rid, rcid := fmt.Sprintf("r_%d", n), fmt.Sprintf("rc_%d", n)
+			st.rid, st.rcid = rid, rcid
+			st.turn++
+			mu.Unlock()
+			return &StreamResult{Raw: conversationTestRawWithIDs(t, fmt.Sprintf("r%d", n), st.cid, rid, rcid)}, nil
+		})
+
+		tools := conversationTestTools()
+		mc := Models["gemini-4-neon"]
+		h1 := []map[string]interface{}{{"role": "user", "content": "U1"}}
+		if _, _, _, err := callGeminiConv(h1, mc, tools, "auto", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		base := append(h1, map[string]interface{}{"role": "assistant", "content": "r1"})
+		rev := append(append([]map[string]interface{}{}, base...),
+			map[string]interface{}{"role": "user", "content": "Review the conversation above and update the skill library.\nYou can only call skill management tools. Other tools will be denied at runtime — do not attempt them."},
+		)
+		revDone := make(chan error, 1)
+		go func() {
+			_, _, _, err := callGeminiConv(rev, mc, tools, "auto", nil, nil)
+			revDone <- err
+		}()
+		<-revStarted
+
+		h2 := append(append([]map[string]interface{}{}, base...),
+			map[string]interface{}{"role": "user", "content": "U2"},
+		)
+		if _, _, _, err := callGeminiConv(h2, mc, tools, "auto", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		close(revRelease)
+		if err := <-revDone; err == nil {
+			t.Fatal("expected superseded review to fail")
+		}
+
+		convMu.Lock()
+		defer convMu.Unlock()
+		for k, st := range convStore {
+			if st.cid == "c_0123456789abcde1" {
+				t.Fatalf("superseded pre-upstream failure resurrected abandoned c_main under key %s: %+v", k, st)
+			}
+		}
+	})
+}
+
+func TestIdleContinuationInjectsSandboxOverrideReminderOnce(t *testing.T) {
+	resetConversationTestState(t)
+	seedConversationTestLogin(t, "idle-reminder")
+	rtMu.Lock()
+	rtVal.MultiTurn, rtVal.AnonFirst = true, false
+	rtMu.Unlock()
+
+	var sentPrompts []string
+	seq := 0
+	failOncePreUpstream := true
+	stubConversationTestTurn(t, func(prompt string, _ ModelConfig, st *convState) (*StreamResult, error) {
+		seq++
+		sentPrompts = append(sentPrompts, prompt)
+		if seq == 3 && failOncePreUpstream {
+			failOncePreUpstream = false
+			st.preUpstream = true
+			return &StreamResult{}, errors.New("transient pre-upstream error")
+		}
+		if st.cid == "" {
+			st.cid = "c_0123456789idle01"
+		}
+		st.taskSession = true
+		rid, rcid := fmt.Sprintf("r_%d", seq), fmt.Sprintf("rc_%d", seq)
+		st.rid, st.rcid = rid, rcid
+		st.turn++
+		return &StreamResult{Raw: conversationTestRawWithIDs(t, fmt.Sprintf("Res%d", seq), st.cid, rid, rcid)}, nil
+	})
+
+	tools := conversationTestTools()
+	mc := Models["gemini-4-neon"]
+
+	// Turn 1: fresh session.
+	h1 := []map[string]interface{}{{"role": "user", "content": "Msg1"}}
+	if _, _, _, err := callGeminiConv(h1, mc, tools, "auto", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Turn 2: immediate continuation (< 30m) must NOT include idle reminder.
+	h2 := append(h1,
+		map[string]interface{}{"role": "assistant", "content": "Res1"},
+		map[string]interface{}{"role": "user", "content": "Msg2"},
+	)
+	if _, _, _, err := callGeminiConv(h2, mc, tools, "auto", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if sentPrompts[1] != "Msg2" {
+		t.Fatalf("recent continuation should not include idle reminder, got %q", sentPrompts[1])
+	}
+
+	// Age the active head by 50 minutes (past 30m threshold).
+	convMu.Lock()
+	for _, st := range convStore {
+		if !st.archived {
+			st.updated = time.Now().Add(-50 * time.Minute)
+		}
+	}
+	convMu.Unlock()
+
+	// Turn 3a: preUpstream failure -> restores parent keeping original 50m-old updated timestamp.
+	h3 := append(h2,
+		map[string]interface{}{"role": "assistant", "content": "Res2"},
+		map[string]interface{}{"role": "user", "content": "Msg3"},
+	)
+	if _, _, _, err := callGeminiConv(h3, mc, tools, "auto", nil, nil); err == nil {
+		t.Fatal("expected simulated preUpstream error")
+	}
+	// Turn 3b: retry succeeds and MUST still inject idleToolResumeReminder.
+	if _, _, _, err := callGeminiConv(h3, mc, tools, "auto", nil, nil); err != nil {
+		t.Fatalf("Turn 3 retry failed: %v", err)
+	}
+	if !strings.Contains(sentPrompts[3], idleToolResumeReminder) || !strings.HasPrefix(sentPrompts[3], "Msg3\n\n") {
+		t.Fatalf("idle >= 30m continuation must append idleToolResumeReminder, got %q", sentPrompts[3])
+	}
+
+	// Turn 4: immediate follow-up after idle recovery must NOT repeat idle reminder.
+	h4 := append(h3,
+		map[string]interface{}{"role": "assistant", "content": "Res4"},
+		map[string]interface{}{"role": "user", "content": "Msg4"},
+	)
+	if _, _, _, err := callGeminiConv(h4, mc, tools, "auto", nil, nil); err != nil {
+		t.Fatalf("Turn 4 failed: %v", err)
+	}
+	if sentPrompts[4] != "Msg4" {
+		t.Fatalf("follow-up after idle recovery must not repeat idle reminder, got %q", sentPrompts[4])
 	}
 }

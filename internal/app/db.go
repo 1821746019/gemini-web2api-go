@@ -133,9 +133,11 @@ CREATE TABLE IF NOT EXISTS conversations (
     proxy_url    TEXT NOT NULL DEFAULT '',
     archived     INTEGER NOT NULL DEFAULT 0,
     branched     INTEGER NOT NULL DEFAULT 0,
-    task_session INTEGER NOT NULL DEFAULT 0,
-    session_meta TEXT,
-    updated_at   INTEGER NOT NULL
+    task_session   INTEGER NOT NULL DEFAULT 0,
+    session_meta   TEXT,
+    bg_review_hash VARCHAR(128) NOT NULL DEFAULT '',
+    sidecar_close  VARCHAR(64) NOT NULL DEFAULT '',
+    updated_at     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(updated_at);
 `
@@ -195,6 +197,8 @@ func getDB() *dbx {
 		// authuser 列三种库的老库都要补：缺这一列时查账号的 SELECT 整条失败、池子直接空掉。
 		// 这句语法三种库通用，已有该列时报错忽略。
 		_, _ = conn.Exec(`ALTER TABLE accounts ADD COLUMN authuser INTEGER NOT NULL DEFAULT 0`)
+		_, _ = conn.Exec(`ALTER TABLE conversations ADD COLUMN bg_review_hash VARCHAR(128) NOT NULL DEFAULT ''`)
+		_, _ = conn.Exec(`ALTER TABLE conversations ADD COLUMN sidecar_close VARCHAR(64) NOT NULL DEFAULT ''`)
 		db = conn
 		dbw = &dbx{conn}
 		logf("[db] opened dialect=%d driver=%s", curDialect, driver)
