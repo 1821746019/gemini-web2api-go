@@ -89,6 +89,9 @@ func resetConversationTestState(t *testing.T) {
 	convStore = map[string]*convState{}
 	convInFlight = map[string]*convFlight{}
 	convMu.Unlock()
+	if dbw != nil {
+		_, _ = dbw.Exec(`DELETE FROM conversations`)
+	}
 	oldRT := rtCfg()
 	rtMu.Lock()
 	rtVal.AnonFirst = true
@@ -911,6 +914,10 @@ func TestCallGeminiConvToolChoiceNoneSkipsSystemReminder(t *testing.T) {
 }
 
 func TestContextFilePromptSmallBudgetDoesNotOverflow(t *testing.T) {
+	full := contextFilePrompt("short user question", 128000, true)
+	if !strings.Contains(full, "read the ENTIRE attached `message.txt` completely") {
+		t.Fatalf("expected normal-budget contextFilePrompt to explicitly require reading full message.txt, got %q", full)
+	}
 	got := contextFilePrompt("short user question", 380, true)
 	if len(got) > 380 {
 		t.Fatalf("expected contextFilePrompt to trim within budget=380, got len=%d: %q", len(got), got)
@@ -1054,5 +1061,235 @@ func TestNormalizeUserForPrefixMidMessageEphemeralBlock(t *testing.T) {
 	trailMeta := "part1\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>"
 	if got := normalizeUserForPrefix(trailMeta); got != "part1" {
 		t.Fatalf("trailing ephemeral block mismatch: %q", got)
+	}
+}
+
+func TestConvTTLMinControlsExpirationAndSweep(t *testing.T) {
+	resetConversationTestState(t)
+	prevDel := scheduleConvDelete
+	defer func() { scheduleConvDelete = prevDel }()
+	var deleted []string
+	scheduleConvDelete = func(st convState) { deleted = append(deleted, st.cid) }
+
+	rtMu.Lock()
+	rtVal.ConvTTLMin = 720
+	rtVal.AutoDeleteConversation = true
+	rtMu.Unlock()
+
+	tenHoursAgo := time.Now().Add(-10 * time.Hour)
+	convMu.Lock()
+	convStore["k_10h"] = &convState{cid: "c_10h", isLogin: true, updated: tenHoursAgo}
+	convMu.Unlock()
+
+	convSweep()
+	if len(deleted) != 0 {
+		t.Fatalf("10h-old conv must survive 12h TTL, deleted=%v", deleted)
+	}
+
+	rtMu.Lock()
+	rtVal.ConvTTLMin = 60
+	rtMu.Unlock()
+
+	convSweep()
+	if len(deleted) != 1 || deleted[0] != "c_10h" {
+		t.Fatalf("10h-old conv must expire when conv_ttl_min=60, deleted=%v", deleted)
+	}
+}
+
+func TestStreamGenerateConvRefreshesAccountCookieOnResume(t *testing.T) {
+	resetConversationTestState(t)
+	id := addTestAccount(t, "resume-cookie-refresh")
+	oldCookie := accountByID(id).Cookie
+	newCookie := oldCookie + "; __Secure-1PSIDTS=rotated_fresh_token"
+	updateAccountCookie(id, newCookie)
+
+	key := xsrfKey(newCookie, 0)
+	xsrfMu.Lock()
+	xsrfCache[key] = xsrfEntry{token: "fresh-xsrf", fetched: time.Now()}
+	xsrfMu.Unlock()
+	t.Cleanup(func() { invalidateXSRF(newCookie) })
+
+	var seenCookie string
+	withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+		seenCookie = r.Header.Get("Cookie")
+		body := conversationTestRawWithIDs(t, "ok", "c_res", "r_2", "rc_2")
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	rtMu.Lock()
+	rtVal.RetryAttempts = 1
+	rtMu.Unlock()
+
+	st := &convState{
+		cid:       "c_res",
+		rid:       "r_1",
+		rcid:      "rc_1",
+		turn:      1,
+		cookie:    oldCookie,
+		sapisid:   extractSAPISID(oldCookie),
+		isLogin:   true,
+		accountID: id,
+	}
+	if _, err := streamGenerateConv("hello again", Models["gemini-3.5-flash-lite"], st, nil, nil, nil); err != nil {
+		t.Fatalf("resume failed: %v", err)
+	}
+	if seenCookie != newCookie {
+		t.Fatalf("expected resumed turn to use rotated account cookie %q, got %q", newCookie, seenCookie)
+	}
+}
+
+func TestConversationSQLitePersistenceAndStartupCleanup(t *testing.T) {
+	resetConversationTestState(t)
+	id := addTestAccount(t, "persist-conv")
+	oldCookie := accountByID(id).Cookie
+	freshCookie := oldCookie + "; __Secure-1PSIDTS=after_restart"
+
+	prevDel := scheduleConvDelete
+	defer func() { scheduleConvDelete = prevDel }()
+	var deleted []string
+	scheduleConvDelete = func(st convState) { deleted = append(deleted, st.cid) }
+
+	rtMu.Lock()
+	rtVal.ConvTTLMin = 720
+	rtVal.AutoDeleteConversation = true
+	rtMu.Unlock()
+
+	// Save one live conversation and one expired conversation into DB.
+	convPut("k_live", &convState{
+		cid: "c_live_db", rid: "r_1", rcid: "rc_1", turn: 2,
+		cookie: oldCookie, sapisid: extractSAPISID(oldCookie),
+		isLogin: true, accountID: id, taskSession: true, sessionMeta: "Conversation ID: abc",
+	})
+	expiredSt := &convState{
+		cid: "c_expired_db", rid: "r_old", rcid: "rc_old", turn: 1,
+		cookie: oldCookie, sapisid: extractSAPISID(oldCookie),
+		isLogin: true, accountID: id, updated: time.Now().Add(-15 * time.Hour),
+	}
+	convPersistPut("k_expired", expiredSt)
+
+	// Simulate account cookie rotation + process restart (empty in-memory convStore).
+	updateAccountCookie(id, freshCookie)
+	convMu.Lock()
+	convStore = map[string]*convState{}
+	convMu.Unlock()
+
+	loadConversations()
+
+	convMu.Lock()
+	restored := convStore["k_live"]
+	_, expiredLoaded := convStore["k_expired"]
+	convMu.Unlock()
+
+	if restored == nil || restored.cid != "c_live_db" || restored.turn != 2 || !restored.taskSession || restored.sessionMeta != "Conversation ID: abc" {
+		t.Fatalf("expected live conversation restored from DB, got %+v", restored)
+	}
+	if restored.cookie != freshCookie {
+		t.Fatalf("expected restored conversation to use latest account cookie, got %q", restored.cookie)
+	}
+	if expiredLoaded {
+		t.Fatal("expired conversation must not be loaded into convStore")
+	}
+	if len(deleted) != 1 || deleted[0] != "c_expired_db" {
+		t.Fatalf("expected expired orphan c_expired_db to be scheduled for deletion on startup, got %v", deleted)
+	}
+}
+
+func TestConvScopeKeyIsOrderIndependentForTools(t *testing.T) {
+	toolA := map[string]interface{}{"type": "function", "function": map[string]interface{}{"name": "alpha", "description": "A"}}
+	toolB := map[string]interface{}{"type": "function", "function": map[string]interface{}{"name": "beta", "description": "B"}}
+	mc := Models["gemini-4-neon"]
+	k1 := convScopeKey(mc, []map[string]interface{}{toolA, toolB}, "auto", "scope-1")
+	k2 := convScopeKey(mc, []map[string]interface{}{toolB, toolA}, "auto", "scope-1")
+	if k1 != k2 {
+		t.Fatalf("reordering the same tools must produce identical convScopeKey: %s vs %s", k1, k2)
+	}
+}
+
+func TestStreamGenerateConvRejectsDisabledAccountOnResume(t *testing.T) {
+	resetConversationTestState(t)
+	id := addTestAccount(t, "resume-disabled")
+	cookie := accountByID(id).Cookie
+	if err := accountSetStatus(id, "disabled"); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := 0
+	withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+		calls++
+		return nil, errors.New("must not hit upstream for disabled account")
+	})
+
+	st := &convState{
+		cid: "c_dis", rid: "r_1", rcid: "rc_1", turn: 1,
+		cookie: cookie, sapisid: extractSAPISID(cookie),
+		isLogin: true, accountID: id,
+	}
+	_, err := streamGenerateConv("hello", Models["gemini-3.5-flash-lite"], st, nil, nil, nil)
+	if err == nil || !errors.Is(err, errConvAccountDisabled) || calls != 0 {
+		t.Fatalf("expected errConvAccountDisabled with 0 upstream calls, got err=%v calls=%d", err, calls)
+	}
+}
+
+func TestPrepareContextFileDeduplicatesInlinedTailAndToolReminder(t *testing.T) {
+	resetConversationTestState(t)
+	cookie := seedConversationTestLogin(t, "ctx-dedup")
+
+	var uploaded string
+	proxy := withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		hdr := make(http.Header)
+		var body string
+		switch r.Header.Get("X-Goog-Upload-Command") {
+		case "start":
+			hdr.Set("X-Goog-Upload-Url", "https://push.clients6.google.com/upload/dedup-test")
+		case "upload, finalize":
+			uploaded = string(data)
+			body = "/contrib_service/ttl_1d/dedup-file"
+		}
+		return &http.Response{StatusCode: 200, Header: hdr, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+
+	msgs := []map[string]interface{}{
+		{"role": "system", "content": strings.Repeat("History line. ", 400)},
+		{"role": "user", "content": "turn 1"},
+		{"role": "assistant", "content": "reply 1"},
+		{"role": "user", "content": "latest short request XYZ"},
+	}
+	fullPrompt, latest := messagesToPrompt(msgs, conversationTestTools(), "auto")
+	inlinePrompt, files, used, err := prepareContextFile(fullPrompt, latest, 5000, cookie, 0, proxy, true)
+	if err != nil || !used || len(files) != 1 {
+		t.Fatalf("prepareContextFile failed: used=%v files=%d err=%v", used, len(files), err)
+	}
+	if !strings.Contains(inlinePrompt, "latest short request XYZ") || !strings.Contains(inlinePrompt, toolFormatReminder) {
+		t.Fatalf("inline prompt must contain latest user request and toolFormatReminder, got %q", inlinePrompt)
+	}
+	if strings.Contains(uploaded, "latest short request XYZ") {
+		t.Fatalf("uploaded message.txt must not duplicate inlined latest user request")
+	}
+	if strings.Contains(uploaded, toolFormatReminder) {
+		t.Fatalf("uploaded message.txt must not duplicate inlined toolFormatReminder")
+	}
+	if !strings.Contains(uploaded, "reply 1") {
+		t.Fatalf("uploaded message.txt must keep prior history")
+	}
+
+	// Oversized latest (> latestInlineLimit) stays in message.txt once and is not inlined.
+	hugeLatest := strings.Repeat("LONG_USER_PAYLOAD_", 300)
+	msgs[3]["content"] = hugeLatest
+	fullPrompt2, latest2 := messagesToPrompt(msgs, conversationTestTools(), "auto")
+	inlinePrompt2, _, used2, err := prepareContextFile(fullPrompt2, latest2, 5000, cookie, 0, proxy, true)
+	if err != nil || !used2 {
+		t.Fatalf("prepareContextFile oversized latest failed: used=%v err=%v", used2, err)
+	}
+	if strings.Contains(inlinePrompt2, hugeLatest) {
+		t.Fatalf("oversized latest must not be inlined")
+	}
+	if !strings.Contains(uploaded, hugeLatest) {
+		t.Fatalf("oversized latest must remain in uploaded message.txt")
+	}
+	if strings.Contains(uploaded, toolFormatReminder) || !strings.Contains(inlinePrompt2, toolFormatReminder) {
+		t.Fatalf("toolFormatReminder should appear only in inline prompt, not duplicated in message.txt")
 	}
 }

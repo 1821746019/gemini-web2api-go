@@ -34,6 +34,7 @@ type convState struct {
 	updated      time.Time
 	archived     bool            // a confirmed older reply; use BranchConversation, never append to it directly
 	branched     bool            // cloned via KDNZr; must omit inner[49]=40 to keep copied history
+	taskSession  bool            // true when this conversation runs in Gemini Task Session mode (inner[49]=40)
 	sessionMeta  string          // compact session-scoped path/ID lines from system prompt, for fork/rewind update notices
 	reqCtx       context.Context // transient per-request cancellation context; never persisted in convStore
 	reqLatest    string          // transient per-request latest turn text for prepareContextFile
@@ -49,10 +50,18 @@ type convFlight struct {
 }
 
 const (
-	// convTTL 跟导出 cookie ~2 小时寿命对齐，过期的会话状态没有复用价值。
-	convTTL = 90 * time.Minute
+	// convTTL 是多轮会话默认保留时长（12 小时，对齐 Gemini 4 持久化隐式缓存窗口）；
+	// 实际运行优先读取 rtCfg().ConvTTLMin。
+	convTTL = 12 * time.Hour
 	convMax = 4000
 )
+
+func currentConvTTL() time.Duration {
+	if m := rtCfg().ConvTTLMin; m > 0 {
+		return time.Duration(m) * time.Minute
+	}
+	return convTTL
+}
 
 var (
 	convMu       sync.Mutex
@@ -64,36 +73,41 @@ var (
 // are immutable; each request must branch to a different upstream chat.
 func convTake(keys []string) (*convState, int) {
 	convMu.Lock()
-	found, foundIdx, orphans := convTakeLocked(keys)
+	found, foundIdx, orphans, deletedKeys := convTakeLocked(keys)
 	convMu.Unlock()
+	convPersistDelete(deletedKeys...)
 	for _, st := range orphans {
 		maybeAutoDeleteConv(st)
 	}
 	return found, foundIdx
 }
 
-func convTakeLocked(keys []string) (*convState, int, []*convState) {
+func convTakeLocked(keys []string) (*convState, int, []*convState, []string) {
 	var expired []*convState
+	var deletedKeys []string
 	var found *convState
 	foundIdx := 0
+	ttl := currentConvTTL()
 	for i := len(keys) - 2; i >= 0; i-- {
 		st, ok := convStore[keys[i]]
 		if !ok {
 			continue
 		}
-		if time.Since(st.updated) > convTTL {
+		if time.Since(st.updated) > ttl {
 			delete(convStore, keys[i])
+			deletedKeys = append(deletedKeys, keys[i])
 			expired = append(expired, st)
 			continue
 		}
 		if !st.archived {
 			delete(convStore, keys[i])
+			deletedKeys = append(deletedKeys, keys[i])
 		}
 		cp := *st
 		found, foundIdx = &cp, i+1
 		break
 	}
-	return found, foundIdx, filterOrphanConvsLocked(expired)
+	return found, foundIdx, filterOrphanConvsLocked(expired), deletedKeys
 }
 
 // convTakeForCall takes a prefix match and registers an in-flight guard for active heads.
@@ -102,9 +116,10 @@ func convTakeLocked(keys []string) (*convState, int, []*convState) {
 // to archive/restore before consuming from convStore.
 func convTakeForCall(keys []string, ctx context.Context) (*convState, int, func()) {
 	findDeeperFlightLocked := func() (*convFlight, bool) {
+		ttl := currentConvTTL()
 		storeIdx := -1
 		for i := len(keys) - 2; i >= 0; i-- {
-			if st, ok := convStore[keys[i]]; ok && time.Since(st.updated) <= convTTL {
+			if st, ok := convStore[keys[i]]; ok && time.Since(st.updated) <= ttl {
 				storeIdx = i
 				break
 			}
@@ -145,7 +160,7 @@ func convTakeForCall(keys []string, ctx context.Context) (*convState, int, func(
 		timer.Stop()
 		convMu.Lock()
 	}
-	found, foundIdx, orphans := convTakeLocked(keys)
+	found, foundIdx, orphans, deletedKeys := convTakeLocked(keys)
 	var release func()
 	if found != nil && !found.archived && foundIdx > 0 {
 		key := keys[foundIdx-1]
@@ -166,6 +181,7 @@ func convTakeForCall(keys []string, ctx context.Context) (*convState, int, func(
 		release = func() {}
 	}
 	convMu.Unlock()
+	convPersistDelete(deletedKeys...)
 	for _, st := range orphans {
 		maybeAutoDeleteConv(st)
 	}
@@ -189,15 +205,18 @@ func convPut(key string, st *convState) {
 	snapshot.updated = time.Now()
 	convStore[key] = &snapshot
 	var evicted []*convState
+	var deletedKeys []string
 	if len(convStore) > convMax {
 		// 简单淘汰：删掉过期的；还超就删最旧的一小批。
+		ttl := currentConvTTL()
 		var oldestK string
 		var oldestT time.Time
 		first := true
 		for k, v := range convStore {
-			if time.Since(v.updated) > convTTL {
+			if time.Since(v.updated) > ttl {
 				evicted = append(evicted, v)
 				delete(convStore, k)
+				deletedKeys = append(deletedKeys, k)
 				continue
 			}
 			if first || v.updated.Before(oldestT) {
@@ -207,10 +226,13 @@ func convPut(key string, st *convState) {
 		if len(convStore) > convMax && oldestK != "" {
 			evicted = append(evicted, convStore[oldestK])
 			delete(convStore, oldestK)
+			deletedKeys = append(deletedKeys, oldestK)
 		}
 	}
 	orphans := filterOrphanConvsLocked(evicted)
 	convMu.Unlock()
+	convPersistPut(key, &snapshot)
+	convPersistDelete(deletedKeys...)
 	for _, st := range orphans {
 		maybeAutoDeleteConv(st)
 	}
@@ -231,14 +253,16 @@ func convRestoreIfAbsent(key string, st *convState) {
 		return
 	}
 	convMu.Lock()
-	defer convMu.Unlock()
 	if _, ok := convStore[key]; ok {
+		convMu.Unlock()
 		return
 	}
 	snapshot := *st
 	clearConvTransient(&snapshot)
 	snapshot.updated = time.Now()
 	convStore[key] = &snapshot
+	convMu.Unlock()
+	convPersistPut(key, &snapshot)
 }
 
 func sleepWithCtx(ctx context.Context, d time.Duration) bool {
@@ -290,18 +314,129 @@ func filterOrphanConvsLocked(removed []*convState) []*convState {
 // convSweep removes expired multi-turn entries and triggers auto-deletion for
 // web conversations that no longer have any live head or branch anchor.
 func convSweep() {
+	ttl := currentConvTTL()
 	convMu.Lock()
 	var expired []*convState
+	var deletedKeys []string
 	for k, v := range convStore {
-		if time.Since(v.updated) > convTTL {
+		if time.Since(v.updated) > ttl {
 			expired = append(expired, v)
 			delete(convStore, k)
+			deletedKeys = append(deletedKeys, k)
 		}
 	}
 	orphans := filterOrphanConvsLocked(expired)
 	convMu.Unlock()
+	convPersistDelete(deletedKeys...)
 	for _, st := range orphans {
 		maybeAutoDeleteConv(st)
+	}
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func convPersistPut(key string, st *convState) {
+	if dbw == nil || key == "" || st == nil || !st.isLogin || st.accountID <= 0 || st.cid == "" {
+		return
+	}
+	cols := []string{
+		"prefix_key", "cid", "rid", "rcid", "tok26", "turn",
+		"account_id", "authuser", "proxy_id", "proxy_url",
+		"archived", "branched", "task_session", "session_meta", "updated_at",
+	}
+	_, _ = dbw.Exec(upsert("conversations", cols, []string{"prefix_key"}),
+		key, st.cid, st.rid, st.rcid, st.tok26, st.turn,
+		st.accountID, st.authuser, st.proxyID, st.proxyURL,
+		boolToInt(st.archived), boolToInt(st.branched), boolToInt(st.taskSession),
+		st.sessionMeta, st.updated.Unix(),
+	)
+}
+
+func convPersistDelete(keys ...string) {
+	if dbw == nil || len(keys) == 0 {
+		return
+	}
+	for _, k := range keys {
+		if k != "" {
+			_, _ = dbw.Exec(`DELETE FROM conversations WHERE prefix_key=?`, k)
+		}
+	}
+}
+
+// loadConversations restores non-expired signed-in multi-turn states from DB on startup
+// and schedules auto-deletion for web conversations that expired while the server was down.
+func loadConversations() {
+	if dbw == nil {
+		return
+	}
+	rows, err := dbw.Query(`SELECT prefix_key, cid, rid, rcid, tok26, turn, account_id, authuser, proxy_id, proxy_url, archived, branched, task_session, COALESCE(session_meta, ''), updated_at FROM conversations`)
+	if err != nil {
+		logf("[conv] 从 DB 恢复会话失败: %v", err)
+		return
+	}
+	defer rows.Close()
+
+	ttl := currentConvTTL()
+	now := time.Now()
+	var expired []*convState
+	var staleKeys []string
+	loaded := 0
+
+	convMu.Lock()
+	for rows.Next() {
+		var key, cid, rid, rcid, tok26, proxyURL, sessionMeta string
+		var turn, authuser, archived, branched, taskSession int
+		var accountID, proxyID, updatedUnix int64
+		if err := rows.Scan(&key, &cid, &rid, &rcid, &tok26, &turn, &accountID, &authuser, &proxyID, &proxyURL, &archived, &branched, &taskSession, &sessionMeta, &updatedUnix); err != nil {
+			continue
+		}
+		updated := time.Unix(updatedUnix, 0)
+		acct := accountByID(accountID)
+		st := &convState{
+			cid:         cid,
+			rid:         rid,
+			rcid:        rcid,
+			tok26:       tok26,
+			turn:        turn,
+			isLogin:     true,
+			accountID:   accountID,
+			authuser:    authuser,
+			proxyID:     proxyID,
+			proxyURL:    proxyURL,
+			updated:     updated,
+			archived:    archived != 0,
+			branched:    branched != 0,
+			taskSession: taskSession != 0,
+			sessionMeta: sessionMeta,
+		}
+		if acct != nil && acct.Cookie != "" {
+			st.cookie = acct.Cookie
+			st.sapisid = extractSAPISID(acct.Cookie)
+		}
+		if now.Sub(updated) > ttl || acct == nil || acct.Status != "enabled" || acct.AuthUser != authuser || acct.Cookie == "" {
+			staleKeys = append(staleKeys, key)
+			if acct != nil && acct.Cookie != "" {
+				expired = append(expired, st)
+			}
+			continue
+		}
+		convStore[key] = st
+		loaded++
+	}
+	orphans := filterOrphanConvsLocked(expired)
+	convMu.Unlock()
+
+	convPersistDelete(staleKeys...)
+	for _, st := range orphans {
+		maybeAutoDeleteConv(st)
+	}
+	if loaded > 0 || len(orphans) > 0 {
+		logf("[conv] 启动恢复 %d 条多轮会话状态，清理 %d 条停机期间过期孤儿会话", loaded, len(orphans))
 	}
 }
 
@@ -494,6 +629,8 @@ func getAnonSession(proxyURL string) (string, error) {
 	return strings.Join(pairs, "; "), nil
 }
 
+var errConvAccountDisabled = errors.New("会话原账号已停用、移除或变更")
+
 // convAccountUnusableError 是会话绑定的登录号取不到 XSRF：cookie 失效或被拦。
 // 新会话据此换下一个号；续接的会话绑死在这个号上，只能报错。
 type convAccountUnusableError struct {
@@ -559,6 +696,18 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 			return &StreamResult{AccountID: conv.accountID}, fmt.Errorf("网页分支的原账号已停用、移除或变更")
 		}
 		conv.cookie, conv.sapisid = account.Cookie, extractSAPISID(account.Cookie)
+	} else if conv.turn > 0 && conv.isLogin && conv.accountID > 0 {
+		// 长时间闲置后续接：从账号池同步最新轮转过的 cookie，避免拿旧快照白跑一次 XSRF 失败；
+		// 若原账号已被手动停用、移除或 authuser 变更，直接拒绝继续使用旧快照。
+		acct := accountByID(conv.accountID)
+		if acct == nil || acct.Status != "enabled" || acct.AuthUser != conv.authuser || acct.Cookie == "" {
+			return &StreamResult{AccountID: conv.accountID}, &convAccountUnusableError{
+				AccountID: conv.accountID,
+				Err:       fmt.Errorf("%w (#%d)", errConvAccountDisabled, conv.accountID),
+			}
+		}
+		conv.cookie = acct.Cookie
+		conv.sapisid = extractSAPISID(acct.Cookie)
 	}
 
 	// 首轮定出口；续接沿用会话原出口（acquireSlot 已优先，但拿不到原出口时只能换，
@@ -661,6 +810,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 	if (branched || conv.branched) && mc.Tool == 0 {
 		inner[49] = nil
 	}
+	conv.taskSession = inner[49] == 40
 
 	innerJSON, _ := json.Marshal(inner)
 	outerJSON, _ := json.Marshal([]interface{}{nil, string(innerJSON)})
@@ -857,6 +1007,11 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	prefixKeys := convPrefixKeys(messages, scope, opt.normalizeToolIDs)
 	conv, prefixLen, releaseFlight := convTakeForCall(prefixKeys, opt.ctx)
 	defer releaseFlight()
+	if conv != nil && conv.archived && conv.taskSession && rtCfg().BranchKeepTaskSession {
+		logf("[conv] 旧轮次属于 Task Session，按配置新建高速 Task Session 重发历史（不走慢速 KDNZr）")
+		releaseFlight()
+		conv, prefixLen = nil, 0
+	}
 	if conv != nil && !conv.isLogin && containsConversationImage(messages[prefixLen:]) {
 		releaseFlight()
 		conv, prefixLen = nil, 0
@@ -895,7 +1050,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		}
 		latest = latestContextForFile(delta, rtCfg().MaxPromptBytes)
 		if hasTools && (conv.archived || deltaContainsUserMessage(delta)) {
-			prompt += "\n\n[System reminder]: If you need a tool, reply with ONE ```tool_call``` block and nothing else. Never output [Tool result for ...] or [Assistant]: lines."
+			prompt += "\n\n[System reminder]: If you need tools, reply with one or more ```tool_call``` blocks (one JSON object per block; independent calls can be emitted together in parallel) and nothing else. Never output [Tool result for ...] or [Assistant]: lines."
 		}
 		logf("[conv] 续接命中 turn=%d，只发 %d 字节（新增 %d 条消息，历史留服务端）", conv.turn, len(prompt), len(delta))
 	}
@@ -966,7 +1121,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		if !fresh && !parent.archived {
 			if conv != nil && conv.preUpstream {
 				var unusable *convAccountUnusableError
-				if !(errors.As(err, &unusable) && xsrfErrBlamesCookie(unusable.Err)) {
+				if !(errors.As(err, &unusable) && (xsrfErrBlamesCookie(unusable.Err) || errors.Is(err, errConvAccountDisabled))) {
 					if conv.cid == parent.cid && conv.cookie != "" {
 						parent.cookie = conv.cookie
 						parent.sapisid = conv.sapisid

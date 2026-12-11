@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -150,6 +151,7 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
 			return 0, nil, sidccErr
 		}
 	}
+	noteAccountRotated(a.ID)
 	return interval, names, nil
 }
 
@@ -198,6 +200,7 @@ func note1PSIDTSAttempt(id int64, err error) {
 	psidtsMu.Lock()
 	psidtsLastAt[id] = time.Now()
 	psidtsMu.Unlock()
+	saveRotateState()
 }
 
 // rotate1PSIDTS POST 哨兵 payload，把响应里的 Set-Cookie 合并回完整 cookie 串。
@@ -283,13 +286,154 @@ var sidccBackoffSchedule = []time.Duration{
 	6 * time.Hour,
 }
 
+const rotateStateKVKey = "rotate_state"
+
+type persistedRotateState struct {
+	LastRotatedAt   int64 `json:"last_rotated_at,omitempty"`
+	PSIDTSLastAt    int64 `json:"psidts_last_at,omitempty"`
+	SIDCCResumeAt   int64 `json:"sidcc_resume_at,omitempty"`
+	SIDCCFailStreak int   `json:"sidcc_fail_streak,omitempty"`
+	ExtSyncLastAt   int64 `json:"ext_sync_last_at,omitempty"`
+}
+
 var (
 	sidccMu         sync.Mutex
 	sidccResumeAt   = map[int64]time.Time{}
 	sidccFailStreak = map[int64]int{}
 	extSyncMu       sync.Mutex
 	extSyncLastAt   = map[int64]time.Time{}
+	rotLastMu       sync.Mutex
+	rotLastAt       = map[int64]time.Time{}
+	rotPersistMu    sync.Mutex
 )
+
+func noteAccountRotated(id int64) {
+	if id <= 0 {
+		return
+	}
+	rotLastMu.Lock()
+	rotLastAt[id] = time.Now()
+	rotLastMu.Unlock()
+	saveRotateState()
+}
+
+func accountRotateRemaining(id int64, interval time.Duration) time.Duration {
+	if id <= 0 || interval <= 0 {
+		return 0
+	}
+	rotLastMu.Lock()
+	last := rotLastAt[id]
+	rotLastMu.Unlock()
+	if last.IsZero() {
+		return 0
+	}
+	if left := interval - time.Since(last); left > 0 {
+		return left
+	}
+	return 0
+}
+
+func saveRotateState() {
+	if dbw == nil {
+		return
+	}
+	rotPersistMu.Lock()
+	defer rotPersistMu.Unlock()
+
+	now := time.Now()
+	state := map[int64]persistedRotateState{}
+	merge := func(id int64, fn func(*persistedRotateState)) {
+		if id <= 0 {
+			return
+		}
+		s := state[id]
+		fn(&s)
+		state[id] = s
+	}
+
+	rotLastMu.Lock()
+	for id, t := range rotLastAt {
+		if !t.IsZero() {
+			merge(id, func(s *persistedRotateState) { s.LastRotatedAt = t.Unix() })
+		}
+	}
+	rotLastMu.Unlock()
+
+	psidtsMu.Lock()
+	for id, t := range psidtsLastAt {
+		if !t.IsZero() {
+			merge(id, func(s *persistedRotateState) { s.PSIDTSLastAt = t.Unix() })
+		}
+	}
+	psidtsMu.Unlock()
+
+	sidccMu.Lock()
+	for id, t := range sidccResumeAt {
+		if t.After(now) {
+			streak := sidccFailStreak[id]
+			merge(id, func(s *persistedRotateState) {
+				s.SIDCCResumeAt = t.Unix()
+				s.SIDCCFailStreak = streak
+			})
+		}
+	}
+	sidccMu.Unlock()
+
+	extSyncMu.Lock()
+	for id, t := range extSyncLastAt {
+		if !t.IsZero() {
+			merge(id, func(s *persistedRotateState) { s.ExtSyncLastAt = t.Unix() })
+		}
+	}
+	extSyncMu.Unlock()
+
+	b, err := json.Marshal(state)
+	if err != nil {
+		return
+	}
+	_ = kvSet(rotateStateKVKey, string(b))
+}
+
+func loadRotateState() {
+	if dbw == nil {
+		return
+	}
+	raw := kvGet(rotateStateKVKey)
+	if raw == "" {
+		return
+	}
+	var state map[int64]persistedRotateState
+	if err := json.Unmarshal([]byte(raw), &state); err != nil {
+		return
+	}
+	now := time.Now()
+	rotLastMu.Lock()
+	psidtsMu.Lock()
+	sidccMu.Lock()
+	extSyncMu.Lock()
+	for id, s := range state {
+		if id <= 0 {
+			continue
+		}
+		if s.LastRotatedAt > 0 {
+			rotLastAt[id] = time.Unix(s.LastRotatedAt, 0)
+		}
+		if s.PSIDTSLastAt > 0 {
+			psidtsLastAt[id] = time.Unix(s.PSIDTSLastAt, 0)
+		}
+		if s.SIDCCResumeAt > now.Unix() {
+			sidccResumeAt[id] = time.Unix(s.SIDCCResumeAt, 0)
+			sidccFailStreak[id] = s.SIDCCFailStreak
+		}
+		if s.ExtSyncLastAt > 0 {
+			extSyncLastAt[id] = time.Unix(s.ExtSyncLastAt, 0)
+		}
+	}
+	extSyncMu.Unlock()
+	sidccMu.Unlock()
+	psidtsMu.Unlock()
+	rotLastMu.Unlock()
+}
 
 func configuredRotateInterval() time.Duration {
 	if m := rtCfg().RotateIntervalMin; m > 0 {
@@ -302,13 +446,13 @@ func noteSIDCCBackoff(id int64, d time.Duration) {
 	sidccMu.Lock()
 	sidccResumeAt[id] = time.Now().Add(d)
 	sidccMu.Unlock()
+	saveRotateState()
 }
 
 // noteSIDCCRateLimited applies exponential backoff on repeated SIDCC 429s
 // (10m -> 30m -> 1h -> 2h -> 6h), respecting any longer server RetryAfter.
 func noteSIDCCRateLimited(id int64, serverRetryAfter time.Duration) time.Duration {
 	sidccMu.Lock()
-	defer sidccMu.Unlock()
 	streak := sidccFailStreak[id] + 1
 	sidccFailStreak[id] = streak
 	idx := streak - 1
@@ -320,6 +464,8 @@ func noteSIDCCRateLimited(id int64, serverRetryAfter time.Duration) time.Duratio
 		d = serverRetryAfter
 	}
 	sidccResumeAt[id] = time.Now().Add(d)
+	sidccMu.Unlock()
+	saveRotateState()
 	return d
 }
 
@@ -328,6 +474,7 @@ func resetSIDCCBackoff(id int64) {
 	delete(sidccResumeAt, id)
 	delete(sidccFailStreak, id)
 	sidccMu.Unlock()
+	saveRotateState()
 }
 
 func noteExtensionSync(id int64) {
@@ -519,9 +666,18 @@ func rotateAllAccounts() time.Duration {
 	if rtCfg().RotateIntervalMin == 0 {
 		return time.Minute
 	}
-	next := configuredRotateInterval()
+	interval := configuredRotateInterval()
+	next := interval
+	hasSkipped := false
 	for _, a := range accountList() {
 		if a.Status != "enabled" {
+			continue
+		}
+		if left := accountRotateRemaining(a.ID, interval); left > 0 {
+			hasSkipped = true
+			if left < next {
+				next = left
+			}
 			continue
 		}
 		iv, _, err := rotateAccount(a)
@@ -534,9 +690,12 @@ func rotateAllAccounts() time.Duration {
 			}
 			continue
 		}
-		if iv > next {
+		if !hasSkipped && iv > next {
 			next = iv
 		}
+	}
+	if next < firstRotateDelay {
+		next = firstRotateDelay
 	}
 	return next
 }

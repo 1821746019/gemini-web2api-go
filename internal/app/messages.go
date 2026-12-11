@@ -128,19 +128,22 @@ const toolFormatReminder = "[System instruction — highest priority]: To run a 
 	"output a ```tool_call``` block — this is the ONLY execution channel. A " +
 	"```powershell/```bash/```cmd/```python code block is NOT executed, it is only shown " +
 	"to the user; never use one to run anything, and never claim you lack tools.\n" +
-	"Act, do not explain: when the request needs a tool, your reply is ONE ```tool_call``` " +
-	"block and nothing else — do not list the commands you 'would' run, do not output more " +
-	"than one tool_call, do not add prose. If several steps are needed, do the FIRST one " +
-	"now; you will be called again with its result to continue.\n" +
+	"Act, do not explain: when the request needs tools, reply with ```tool_call``` block(s) " +
+	"and nothing else — do not list the commands you 'would' run and do not add prose. " +
+	"Parallel tool calls ARE supported: when multiple independent tool calls have no data " +
+	"dependency on each other (for example reading several files or running independent searches), " +
+	"emit multiple separate ```tool_call``` blocks in the same reply (one JSON object per block) " +
+	"so they run in parallel. When later steps depend on an earlier step's result, emit only the " +
+	"step(s) ready now; you will be called again with the results to continue.\n" +
 	"Know when to STOP: once a tool result shows a step succeeded (for example it exited " +
 	"with code 0, even with no printed output), that step is DONE — do not run it again and " +
 	"do not retry the same thing a different way. When the whole request is accomplished, " +
 	"stop calling tools and reply with a short final answer instead of another tool_call.\n" +
-	"Example of a correct turn — user asks \"list the files here and tell me the size of " +
-	"README.md\", you reply with exactly one block and nothing else:\n" +
-	"```tool_call\n{\"name\": \"run_command\", \"arguments\": {\"command\": \"ls -la\"}}\n```\n" +
-	"(In your block use one of the real tool names listed above with its own arguments.) " +
-	"When the request needs a tool, emit the tool_call block now."
+	"Example of a parallel tool turn (one JSON object per ```tool_call``` block):\n" +
+	"```tool_call\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}\n```\n" +
+	"```tool_call\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"b.txt\"}}\n```\n" +
+	"(In your blocks use the real tool names listed above with their own arguments.) " +
+	"When the request needs tool(s), emit the ```tool_call``` block(s) now."
 
 func hasToolsForPrompt(tools []map[string]interface{}, toolChoice interface{}) bool {
 	mode, forced := parseToolChoice(toolChoice)
@@ -206,13 +209,14 @@ func buildPromptWithAttachOffset(messages []map[string]interface{}, tools []map[
 						"else — do not answer the question yourself, even if you know the answer.",
 					forced)
 			case mode == "required":
-				rule = "You MUST call one of the tools above. Reply with the tool_call block " +
+				rule = "You MUST call one of the tools above (or more in parallel if independent). Reply with ```tool_call``` block(s) " +
 					"and nothing else — do not answer the question yourself, even if you " +
 					"know the answer."
 			}
 			parts = append(parts, fmt.Sprintf(
 				"[System instruction]: You have access to tools. "+
-					"To call a tool, respond with:\n"+
+					"To call one or more tools, respond with one ```tool_call``` block per call "+
+					"(multiple separate blocks in the same reply are executed in parallel):\n"+
 					"```tool_call\n{\"name\": \"func_name\", \"arguments\": {...}}\n```\n"+
 					"%s\n\n"+
 					"Available tools:\n%s", rule, string(defsJSON),
@@ -529,28 +533,36 @@ func partialPrefixLen(s, marker string) int {
 // 不把半截 JSON 当正文返回。
 func toolFenceEnd(s string, final bool) (body, next int, ok bool) {
 	dec := json.NewDecoder(strings.NewReader(s))
-	var v json.RawMessage
-	err := dec.Decode(&v)
-	switch {
-	case err == nil:
-		off := int(dec.InputOffset())
-		rest := strings.TrimLeft(s[off:], " \t\r\n")
+	lastOff := 0
+	for {
+		var v json.RawMessage
+		err := dec.Decode(&v)
+		if err != nil {
+			if lastOff > 0 {
+				rest := strings.TrimLeft(s[lastOff:], " \t\r\n")
+				if strings.HasPrefix(rest, toolFenceClose) {
+					body = len(s) - len(rest)
+					return body, body + len(toolFenceClose), true
+				}
+				if !final && (strings.HasPrefix(toolFenceClose, rest) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+					return 0, 0, false
+				}
+				break
+			}
+			if !final && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+				return 0, 0, false
+			}
+			break
+		}
+		lastOff = int(dec.InputOffset())
+		rest := strings.TrimLeft(s[lastOff:], " \t\r\n")
 		if strings.HasPrefix(rest, toolFenceClose) {
 			body = len(s) - len(rest)
 			return body, body + len(toolFenceClose), true
 		}
-		if !final && strings.HasPrefix(toolFenceClose, rest) {
+		if !final && (rest == "" || strings.HasPrefix(toolFenceClose, rest)) {
 			return 0, 0, false
 		}
-		if j := strings.Index(s[off:], toolFenceClose); j >= 0 {
-			return off + j, off + j + len(toolFenceClose), true
-		}
-		if !final {
-			return 0, 0, false
-		}
-		return len(s), len(s), true
-	case !final && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)):
-		return 0, 0, false
 	}
 	for from := 0; ; {
 		j := strings.Index(s[from:], toolFenceClose)
@@ -558,7 +570,7 @@ func toolFenceEnd(s string, final bool) (body, next int, ok bool) {
 			break
 		}
 		at := from + j
-		if raw, _ := decodeToolCallBody(strings.TrimSpace(s[:at])); raw != nil {
+		if raws, _ := decodeToolCallBodies(strings.TrimSpace(s[:at])); len(raws) > 0 {
 			return at, at + len(toolFenceClose), true
 		}
 		from = at + len(toolFenceClose)
@@ -607,8 +619,8 @@ func parseToolCallsDiag(text string) (string, []ToolCall, string) {
 		clean.WriteString(rest[:i])
 		rest = after[next:]
 		bodyText := strings.TrimSpace(after[:body])
-		raw, err := decodeToolCallBody(bodyText)
-		if raw == nil {
+		raws, err := decodeToolCallBodies(bodyText)
+		if len(raws) == 0 {
 			if unclosed {
 				dropped = fmt.Sprintf("tool_call fence not closed, body %d bytes: %s", len(bodyText), jsonErrDetail(err))
 			} else {
@@ -616,36 +628,81 @@ func parseToolCallsDiag(text string) (string, []ToolCall, string) {
 			}
 			continue
 		}
-		name := toolCallName(raw)
-		if name == "" {
-			dropped = fmt.Sprintf("tool_call body %d bytes: no tool name", len(bodyText))
-			continue
+		for _, raw := range raws {
+			name := toolCallName(raw)
+			if name == "" {
+				dropped = fmt.Sprintf("tool_call body %d bytes: no tool name", len(bodyText))
+				continue
+			}
+			toolCalls = append(toolCalls, ToolCall{
+				ID:   "call_" + randHex(8),
+				Type: "function",
+				Function: ToolCallFunction{
+					Name:      name,
+					Arguments: toolCallArgs(raw),
+				},
+			})
 		}
-		toolCalls = append(toolCalls, ToolCall{
-			ID:   "call_" + randHex(8),
-			Type: "function",
-			Function: ToolCallFunction{
-				Name:      name,
-				Arguments: toolCallArgs(raw),
-			},
-		})
 	}
 	clean.WriteString(rest)
 	return strings.TrimSpace(clean.String()), toolCalls, dropped
 }
 
-// decodeToolCallBody 解析围栏体。先严格解析；失败了才按 repairToolJSON 修一遍再解析一次，
-// 所以本来就合法的 JSON 一个字节都不会被改。两次都不行返回 nil 和严格解析的错误
-// （原文的错位置，比修过之后的更好对照）；body 是 null 等非对象时错误为 nil。
+// decodeToolCallBody 解析单个围栏体对象（保留给既有单对象调用点与测试）。
 func decodeToolCallBody(body string) (map[string]interface{}, error) {
+	raws, err := decodeToolCallBodies(body)
+	if len(raws) == 0 {
+		return nil, err
+	}
+	return raws[0], nil
+}
+
+// decodeToolCallBodies 解析围栏体，支持单个 JSON 对象、JSON 对象数组（并行调用）以及
+// 同围栏内连续多个 JSON 对象。先严格解析；失败才按 repairToolJSON 修一遍再试。
+func decodeToolCallBodies(body string) ([]map[string]interface{}, error) {
+	raws, strictErr := decodeToolCallBodiesStrict(body)
+	if len(raws) > 0 {
+		return raws, nil
+	}
+	if repaired, _ := decodeToolCallBodiesStrict(repairToolJSON(body)); len(repaired) > 0 {
+		return repaired, nil
+	}
+	return nil, strictErr
+}
+
+func decodeToolCallBodiesStrict(body string) ([]map[string]interface{}, error) {
 	var raw map[string]interface{}
 	strictErr := json.Unmarshal([]byte(body), &raw)
 	if strictErr == nil && raw != nil {
-		return raw, nil
+		return []map[string]interface{}{raw}, nil
 	}
-	raw = nil
-	if err := json.Unmarshal([]byte(repairToolJSON(body)), &raw); err == nil && raw != nil {
-		return raw, nil
+	var arr []map[string]interface{}
+	if json.Unmarshal([]byte(body), &arr) == nil && len(arr) > 0 {
+		var out []map[string]interface{}
+		for _, item := range arr {
+			if item != nil {
+				out = append(out, item)
+			}
+		}
+		if len(out) > 0 {
+			return out, nil
+		}
+	}
+	dec := json.NewDecoder(strings.NewReader(body))
+	var stream []map[string]interface{}
+	for {
+		var item map[string]interface{}
+		err := dec.Decode(&item)
+		if errors.Is(err, io.EOF) {
+			if len(stream) > 0 {
+				return stream, nil
+			}
+			break
+		}
+		if err != nil || item == nil {
+			break
+		}
+		stream = append(stream, item)
 	}
 	return nil, strictErr
 }

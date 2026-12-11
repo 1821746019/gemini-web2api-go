@@ -249,7 +249,7 @@ func TestBranchedModelsOmitSlot49(t *testing.T) {
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			})
 			rtMu.Lock()
-			rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts = true, false, 1
+			rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts, rtVal.BranchKeepTaskSession = true, false, 1, false
 			rtMu.Unlock()
 			msg := func(role, text string) map[string]any { return map[string]any{"role": role, "content": text} }
 			mc := Models[tc.model]
@@ -331,7 +331,7 @@ func TestSessionForkAndRewindInterleaving(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	})
 	rtMu.Lock()
-	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts = true, false, 1
+	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts, rtVal.BranchKeepTaskSession = true, false, 1, false
 	rtMu.Unlock()
 	msg := func(role, text string) map[string]any { return map[string]any{"role": role, "content": text} }
 	mc := Models["gemini-4-neon"]
@@ -480,7 +480,7 @@ func TestForkWithChangedSessionMetadataAndImagesReusesAndBranchesWithoutReplay(t
 		return &http.Response{StatusCode: 200, Header: hdr, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	})
 	rtMu.Lock()
-	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts = true, false, 1
+	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts, rtVal.BranchKeepTaskSession = true, false, 1, false
 	rtMu.Unlock()
 
 	sysPrompt := func(convID, workdir string) map[string]any {
@@ -561,5 +561,102 @@ func TestForkWithChangedSessionMetadataAndImagesReusesAndBranchesWithoutReplay(t
 	}
 	if strings.Contains(prompts[3], "[System context update]:") {
 		t.Fatalf("returning to Session A with unchanged system prompt must not inject system update: %q", prompts[3])
+	}
+}
+
+func TestBranchKeepTaskSessionStartsFreshTaskSession(t *testing.T) {
+	resetConversationTestState(t)
+	seedConversationTestLogin(t, "keep-task-session")
+	branchRPCs := 0
+	seq := 0
+	var events []string
+	var slot49s []any
+	var prompts []string
+	withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+		form, err := readConversationTestForm(r)
+		if err != nil {
+			return nil, err
+		}
+		var body string
+		switch rpc := r.URL.Query().Get("rpcids"); rpc {
+		case "KDNZr":
+			branchRPCs++
+			row := make([]any, 18)
+			row[0], row[1], row[17] = "c_kdnzr", "Branch", []any{"r_kdnzr_0", "c_task_1", "r_1", "title"}
+			body = conversationTestRPC(t, rpc, []any{row})
+		case "hNvQHb":
+			turn := []any{[]any{"c_kdnzr", "r_kdnzr_0"}, nil, nil, []any{[]any{[]any{"rc_kdnzr_0"}}, nil, nil, "rc_kdnzr_0"}}
+			body = conversationTestRPC(t, rpc, []any{[]any{turn}})
+		default:
+			inner, err := decodeConversationTestMessage(form)
+			if err != nil {
+				return nil, err
+			}
+			prompt := inner[0].([]any)[0].(string)
+			ids := inner[2].([]any)
+			cid := ids[0].(string)
+			if cid == "" {
+				seq++
+				cid = fmt.Sprintf("c_task_%d", seq)
+			}
+			prompts = append(prompts, prompt)
+			slot49s = append(slot49s, inner[49])
+			events = append(events, fmt.Sprintf("send:%s:turn=%v", cid, inner[17]))
+			rid := fmt.Sprintf("r_%d", len(prompts))
+			body = conversationTestRawWithIDs(t, fmt.Sprintf("ans_%d", len(prompts)), cid, rid, "rc_"+rid)
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	rtMu.Lock()
+	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts, rtVal.BranchKeepTaskSession = true, false, 1, true
+	rtMu.Unlock()
+
+	msg := func(role, text string) map[string]any { return map[string]any{"role": role, "content": text} }
+	mc := Models["gemini-4-neon"]
+	ask := func(hist ...map[string]any) {
+		t.Helper()
+		if _, _, _, err := callGeminiConv(hist, mc, nil, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Turn 1 -> Turn 2 on original Task Session c_task_1
+	t1 := []map[string]any{msg("user", "u1"), msg("assistant", "ans_1")}
+	t2 := append(append([]map[string]any{}, t1...), msg("user", "u2"), msg("assistant", "ans_2"))
+	ask(t1[0])
+	ask(append(t1, msg("user", "u2"))...)
+
+	// Rewind to Turn 1 with BranchKeepTaskSession=true: must start fresh Task Session c_task_2 (49=40), NOT KDNZr
+	rw1 := append(append([]map[string]any{}, t1...), msg("user", "u2_rewound"))
+	ask(rw1...)
+	// Follow-up on rewound branch must continue incrementally on c_task_2 with 49=40
+	rw2 := append(append([]map[string]any{}, rw1...), msg("assistant", "ans_3"), msg("user", "u3_rewound"))
+	ask(rw2...)
+	// Original session must still continue incrementally on c_task_1 with 49=40
+	ask(append(t2, msg("user", "u3_orig"))...)
+
+	if branchRPCs != 0 {
+		t.Fatalf("BranchKeepTaskSession=true must not call KDNZr for Task Session, got %d calls", branchRPCs)
+	}
+	wantEvents := []string{
+		"send:c_task_1:turn=[[0]]",
+		"send:c_task_1:turn=[[1]]",
+		"send:c_task_2:turn=[[0]]",
+		"send:c_task_2:turn=[[1]]",
+		"send:c_task_1:turn=[[2]]",
+	}
+	if !reflect.DeepEqual(events, wantEvents) {
+		t.Fatalf("events mismatch:\n got: %v\nwant: %v", events, wantEvents)
+	}
+	for i, s49 := range slot49s {
+		if s49 != float64(40) {
+			t.Fatalf("call %d expected inner[49]=40 (Task Session), got %v", i, s49)
+		}
+	}
+	if !strings.Contains(prompts[2], "u1") || !strings.Contains(prompts[2], "u2_rewound") {
+		t.Fatalf("fresh Task Session branch should replay full history, got %q", prompts[2])
+	}
+	if prompts[3] != "u3_rewound" || prompts[4] != "u3_orig" {
+		t.Fatalf("follow-ups must stay incremental, got p3=%q p4=%q", prompts[3], prompts[4])
 	}
 }

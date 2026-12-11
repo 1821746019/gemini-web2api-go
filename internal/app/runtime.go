@@ -54,6 +54,11 @@ type RuntimeConfig struct {
 	// 命中就只发最新一句、历史留服务端，绕开单请求字节墙。匿名/登录都行，见 conversation.go。
 	// 默认 true。实测多轮不放大上下文窗口，只让长对话不撞单请求墙。
 	MultiTurn bool `json:"multi_turn"`
+	// BranchKeepTaskSession 控制 Task Session（inner[49]=40，如 4 Neon / 付费 4 Hydrogen）
+	// 在分支或 rewind 时的策略：true（默认）= 新建高速 Task Session 重发历史；false = 走网页 KDNZr 分支（降速为 Chat Session）。
+	BranchKeepTaskSession bool `json:"branch_keep_task_session"`
+	// 多轮会话缓存保留及自动删除间隔（分钟，按最后活跃时间滑动计算）。默认 720（12 小时，对齐 Gemini 4 隐式缓存 SSD 持久层）。
+	ConvTTLMin int `json:"conv_ttl_min"`
 	// 出完结果（或多轮会话过期/淘汰后）自动删掉 gemini.google.com 上的会话（#19）。只登录态生效。默认 true。
 	AutoDeleteConversation bool `json:"auto_delete_conversation"`
 	// 匿名优先（#20）：不需要登录态能力的请求（纯文本、非思考、无工具、无图）走匿名、
@@ -123,8 +128,10 @@ func initRuntimeConfig() {
 		StrictProxyBinding: cfg.StrictProxyBinding,
 		FallbackAnon:       cfg.FallbackAnon,
 		GeminiBLAuto:       cfg.GeminiBLAuto,
-		MaxPromptBytes:     cfg.MaxPromptBytes,
-		MultiTurn:          cfg.MultiTurn,
+		MaxPromptBytes:        cfg.MaxPromptBytes,
+		MultiTurn:             cfg.MultiTurn,
+		BranchKeepTaskSession: cfg.BranchKeepTaskSession,
+		ConvTTLMin:            cfg.ConvTTLMin,
 
 		AutoDeleteConversation: cfg.AutoDeleteConversation,
 		AnonFirst:              cfg.AnonFirst,
@@ -202,6 +209,7 @@ func validateRuntimeConfig(c RuntimeConfig) error {
 		{"stream_idle_timeout_sec", c.StreamIdleTimeoutSec, 0, 600},
 		{"rotate_interval_min", c.RotateIntervalMin, 0, 1440},
 		{"thoughts_token_multiplier", c.ThoughtsTokenMultiplier, 1, 100},
+		{"conv_ttl_min", c.ConvTTLMin, 5, 10080},
 	} {
 		if r.v < r.min || r.v > r.max {
 			return fmt.Errorf("%s=%d 超出允许范围 [%d, %d]", r.name, r.v, r.min, r.max)

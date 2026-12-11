@@ -287,3 +287,75 @@ func TestRotateAccountSerializesConcurrent1PSIDTSAndPreservesNewestCookie(t *tes
 		t.Fatalf("newest 1PSIDTS was lost or clobbered: %+v", updated)
 	}
 }
+
+func TestRotateStatePersistsAcrossRestartAndSkipsRecentAccounts(t *testing.T) {
+	id := addTestAccount(t, "persist-rotate")
+	oldRT := rtCfg()
+	t.Cleanup(func() {
+		rtMu.Lock()
+		rtVal = oldRT
+		rtMu.Unlock()
+		rotLastMu.Lock()
+		delete(rotLastAt, id)
+		rotLastMu.Unlock()
+		psidtsMu.Lock()
+		delete(psidtsLastAt, id)
+		psidtsMu.Unlock()
+		resetSIDCCBackoff(id)
+		extSyncMu.Lock()
+		delete(extSyncLastAt, id)
+		extSyncMu.Unlock()
+		saveRotateState()
+	})
+
+	rtMu.Lock()
+	rtVal.RotateIntervalMin = 20
+	rtMu.Unlock()
+
+	noteAccountRotated(id)
+	noteSIDCCRateLimited(id, 0)
+	noteExtensionSync(id)
+	noteSIDCCRateLimited(id, 0)
+
+	// Simulate restart: wipe in-memory rotate maps and reload from DB.
+	rotLastMu.Lock()
+	rotLastAt = map[int64]time.Time{}
+	rotLastMu.Unlock()
+	psidtsMu.Lock()
+	psidtsLastAt = map[int64]time.Time{}
+	psidtsMu.Unlock()
+	sidccMu.Lock()
+	sidccResumeAt = map[int64]time.Time{}
+	sidccFailStreak = map[int64]int{}
+	sidccMu.Unlock()
+	extSyncMu.Lock()
+	extSyncLastAt = map[int64]time.Time{}
+	extSyncMu.Unlock()
+
+	loadRotateState()
+
+	if left := accountRotateRemaining(id, 20*time.Minute); left <= 18*time.Minute {
+		t.Fatalf("expected ~20m remaining after reload, got %s", left)
+	}
+	if left := sidccBackoffLeft(id); left <= 8*time.Minute {
+		t.Fatalf("expected SIDCC 429 backoff preserved across restart, got %s", left)
+	}
+	if !extensionSyncedWithin(id, 15*time.Minute) {
+		t.Fatal("expected extension sync timestamp preserved across restart")
+	}
+
+	// rotateAllAccounts must skip this recently rotated account without any upstream calls.
+	var hits atomic.Int32
+	withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+		hits.Add(1)
+		return nil, fmt.Errorf("unexpected upstream rotate call: %s", r.URL.String())
+	})
+	bindAccountProxy(id, 99901202)
+	next := rotateAllAccounts()
+	if hits.Load() != 0 {
+		t.Fatalf("recently rotated account should be skipped on restart, got %d upstream calls", hits.Load())
+	}
+	if next <= 0 || next > 20*time.Minute {
+		t.Fatalf("unexpected next rotate delay: %s", next)
+	}
+}

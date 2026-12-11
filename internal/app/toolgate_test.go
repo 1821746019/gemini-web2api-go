@@ -291,3 +291,65 @@ func TestParseToolCallsOnlyBadFenceIsEmpty(t *testing.T) {
 		}
 	}
 }
+
+func TestParseAndGateParallelToolCalls(t *testing.T) {
+	t.Run("multiple separate fences", func(t *testing.T) {
+		full := "```tool_call\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.go\"}}\n```\n" +
+			"```tool_call\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"b.go\"}}\n```"
+		if got := feed(t, chars(full)); strings.TrimSpace(got) != "" {
+			t.Fatalf("gate leaked text: %q", got)
+		}
+		text, calls := parseToolCalls(full)
+		if text != "" || len(calls) != 2 || calls[0].Function.Name != "read_file" || calls[1].Function.Arguments != `{"path":"b.go"}` {
+			t.Fatalf("unexpected parse result: text=%q calls=%+v", text, calls)
+		}
+	})
+
+	t.Run("json array inside single fence", func(t *testing.T) {
+		full := "checking\n```tool_call\n[{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.go\"}},{\"name\":\"search\",\"arguments\":{\"q\":\"foo\"}}]\n```\ndone"
+		streamed := feed(t, chars(full))
+		text, calls := parseToolCalls(full)
+		if strings.TrimSpace(streamed) != "checking\n\ndone" {
+			t.Fatalf("streamed mismatch: %q", streamed)
+		}
+		if text != "checking\n\ndone" || len(calls) != 2 || calls[0].Function.Name != "read_file" || calls[1].Function.Name != "search" {
+			t.Fatalf("array parse mismatch: text=%q calls=%+v", text, calls)
+		}
+	})
+
+	t.Run("ndjson multiple objects inside single fence with embedded backticks", func(t *testing.T) {
+		full := "start\n```tool_call\n" +
+			`{"name":"read_file","arguments":{"path":"a.go"}}` + "\n" +
+			fencedArgsCall + "\n```\nend"
+		streamed := feed(t, chars(full))
+		text, calls := parseToolCalls(full)
+		if strings.TrimSpace(streamed) != "start\n\nend" {
+			t.Fatalf("ndjson streamed mismatch: %q", streamed)
+		}
+		if text != "start\n\nend" || len(calls) != 2 || calls[0].Function.Name != "read_file" || calls[1].Function.Name != "write_file" {
+			t.Fatalf("ndjson parse mismatch: text=%q calls=%+v", text, calls)
+		}
+	})
+
+	t.Run("json array with cite marker and bare newline repair", func(t *testing.T) {
+		full := "```tool_call\n[cite: 1][{\"name\":\"f1\",\"arguments\":{\"s\":\"line1\nline2\"}},{\"name\":\"f2\",\"arguments\":{}}]\n```"
+		text, calls := parseToolCalls(full)
+		if text != "" || len(calls) != 2 || calls[0].Function.Name != "f1" || calls[1].Function.Name != "f2" {
+			t.Fatalf("repaired array mismatch: text=%q calls=%+v", text, calls)
+		}
+	})
+
+	t.Run("prompt allows parallel tool calls", func(t *testing.T) {
+		prompt := buildPrompt(
+			[]map[string]interface{}{{"role": "user", "content": "read two files"}},
+			conversationTestTools(),
+			"auto",
+		)
+		if strings.Contains(prompt, "do not output more than one tool_call") {
+			t.Fatalf("prompt must no longer forbid parallel tool calls")
+		}
+		if !strings.Contains(prompt, "Parallel tool calls ARE supported") {
+			t.Fatalf("prompt should explicitly instruct parallel tool calls")
+		}
+	})
+}

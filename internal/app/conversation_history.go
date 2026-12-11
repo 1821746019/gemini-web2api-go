@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -182,9 +183,17 @@ func useMultiTurn(mc ModelConfig, messages []map[string]interface{}) bool {
 
 // Model/tool policy changes require a fresh upstream conversation because the
 // retained history contains the original tool instructions and model state.
+// Tools are canonicalized order-independently so reordering the same tool set
+// does not invalidate continuation prefixes.
 func convScopeKey(mc ModelConfig, tools []map[string]interface{}, choice interface{}, requestScope string) string {
-	if len(tools) == 0 {
-		tools = nil
+	var canonicalTools []string
+	if len(tools) > 0 {
+		canonicalTools = make([]string, 0, len(tools))
+		for _, tool := range tools {
+			tb, _ := json.Marshal(tool)
+			canonicalTools = append(canonicalTools, string(tb))
+		}
+		sort.Strings(canonicalTools)
 	}
 	mode, forced := parseToolChoice(choice)
 	b, _ := json.Marshal(struct {
@@ -192,9 +201,9 @@ func convScopeKey(mc ModelConfig, tools []map[string]interface{}, choice interfa
 		Caller, Model        string
 		Mode, Thinking, Tool int
 		Account              int64
-		Tools                []map[string]interface{}
+		Tools                []string
 		ToolMode, ForcedTool string
-	}{1, requestScope, mc.HexID, mc.Mode, mc.thinkWire(), mc.Tool, mc.PinAccountID, tools, mode, forced})
+	}{1, requestScope, mc.HexID, mc.Mode, mc.thinkWire(), mc.Tool, mc.PinAccountID, canonicalTools, mode, forced})
 	return hashStr(string(b))
 }
 

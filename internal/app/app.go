@@ -82,6 +82,8 @@ func Run() {
 	loadProxies()
 	seedProxiesFromConfig() // --proxy / 遗留静态代理并进代理池
 	seedCookiesFromConfig() // --cookie-file / 遗留单 cookie 并进 cookie 池
+	loadRotateState()       // 从 DB 恢复账号上次保活时间与 429 退避状态，避免重启无差别重刷
+	loadConversations()     // 从 DB 恢复未过期的多轮会话，并清理停机期间过期的网页孤儿会话
 	resolvedAPIKey := initAPIKey(*apiKey)
 	initTokenizer()
 	startScheduler()

@@ -117,6 +117,27 @@ CREATE TABLE IF NOT EXISTS accounts (
     authuser      INTEGER NOT NULL DEFAULT 0      -- 浏览器多号登录时的账号序号（/u/N），0 = 默认号
 );
 CREATE INDEX IF NOT EXISTS idx_accounts_pick ON accounts(status, last_used_at);
+
+-- 多轮会话状态持久化：重启后恢复未过期的登录态会话，并清理停机期间过期的网页孤儿会话。
+-- 不存明文 cookie，启动加载时按 account_id 从 accounts 表恢复最新 cookie。
+CREATE TABLE IF NOT EXISTS conversations (
+    prefix_key   TEXT PRIMARY KEY,
+    cid          TEXT NOT NULL,
+    rid          TEXT NOT NULL,
+    rcid         TEXT NOT NULL DEFAULT '',
+    tok26        TEXT NOT NULL DEFAULT '',
+    turn         INTEGER NOT NULL DEFAULT 0,
+    account_id   INTEGER NOT NULL DEFAULT 0,
+    authuser     INTEGER NOT NULL DEFAULT 0,
+    proxy_id     INTEGER NOT NULL DEFAULT 0,
+    proxy_url    TEXT NOT NULL DEFAULT '',
+    archived     INTEGER NOT NULL DEFAULT 0,
+    branched     INTEGER NOT NULL DEFAULT 0,
+    task_session INTEGER NOT NULL DEFAULT 0,
+    session_meta TEXT,
+    updated_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(updated_at);
 `
 
 func getDB() *dbx {

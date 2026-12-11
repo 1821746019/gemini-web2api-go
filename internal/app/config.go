@@ -44,6 +44,11 @@ type Config struct {
 	MaxPromptBytes int `json:"max_prompt_bytes"`
 	// 是否走 Gemini 原生 conversation_id 服务端多轮。默认 true，见 conversation.go。
 	MultiTurn bool `json:"multi_turn"`
+	// Task Session（inner[49]=40）分支或 rewind 时是否新建高速 Task Session 重发上下文，
+	// 避免走网页 KDNZr 分支后永久降级为慢速 Chat Session。默认 true（选项 B）。
+	BranchKeepTaskSession bool `json:"branch_keep_task_session"`
+	// 多轮会话缓存保留及自动删除间隔（分钟，按最后活跃时间滑动计算）。默认 720（12 小时）。
+	ConvTTLMin int `json:"conv_ttl_min"`
 	// 出完结果是否自动删掉 gemini.google.com 上留下的这条会话（#19，rpc GzXR5e）。
 	// 只登录态生效（删除要 XSRF）；异步 best-effort，删失败只记日志不影响响应。默认 true。
 	AutoDeleteConversation bool `json:"auto_delete_conversation"`
@@ -121,6 +126,8 @@ func defaultConfig() Config {
 		// 135,990 字节各 1/3，141,920 字节各 1/3。取 128000 留一点余量。
 		MaxPromptBytes:         128000,
 		MultiTurn:              true,
+		BranchKeepTaskSession:  true,
+		ConvTTLMin:             720,
 		AutoDeleteConversation: true,
 		AnonFirst:              false,
 		TemporaryChat:          false,
