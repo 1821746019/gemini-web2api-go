@@ -42,6 +42,8 @@ func Run() {
 	dbPath := flag.String("db", "", "SQLite path (default: ./data/gemini.db)")
 	adminToken := flag.String("admin-token", "", "admin token (empty = no auth, only safe on 127.0.0.1)")
 	apiKey := flag.String("api-key", "", "API key for /v1/* (locked). Empty = use kv-table key (auto-gen on first boot, mutable from admin UI)")
+	tlsCert := flag.String("tls-cert", "", "path to TLS certificate PEM file (enables native HTTPS with hot-reload)")
+	tlsKey := flag.String("tls-key", "", "path to TLS private key PEM file (must be set together with --tls-cert)")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -72,8 +74,18 @@ func Run() {
 	if *adminToken != "" {
 		cfg.AdminToken = *adminToken
 	}
+	if *tlsCert != "" {
+		cfg.TLSCert = *tlsCert
+	}
+	if *tlsKey != "" {
+		cfg.TLSKey = *tlsKey
+	}
 	if envTok := os.Getenv("ADMIN_TOKEN"); envTok != "" && cfg.AdminToken == "" {
 		cfg.AdminToken = envTok
+	}
+	if (cfg.TLSCert == "") != (cfg.TLSKey == "") {
+		fmt.Fprintln(os.Stderr, "config error: tls_cert and tls_key must both be set to enable HTTPS")
+		os.Exit(1)
 	}
 
 	// boot DB and load proxy pool
@@ -167,6 +179,16 @@ func Run() {
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 0, // streaming responses can be long
 	}
+	scheme := "http"
+	if cfg.TLSCert != "" {
+		reloader, err := newTLSCertReloader(cfg.TLSCert, cfg.TLSKey)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "tls init error: %v\n", err)
+			os.Exit(1)
+		}
+		server.TLSConfig = reloader.TLSConfig()
+		scheme = "https"
+	}
 	// 先绑定端口再打印横幅：端口被占时不会印出 Listening，印出来时端口已经能连，
 	// 拉起本程序的父进程可以把 Listening 这一行当就绪信号（#101）。
 	ln, err := net.Listen("tcp", addr)
@@ -190,8 +212,11 @@ func Run() {
 	sort.Strings(modelNames)
 
 	fmt.Printf("gemini-web2api-go v%s\n", Version)
-	fmt.Printf("  Listening:   http://%s:%d\n", cfg.Host, ln.Addr().(*net.TCPAddr).Port)
-	fmt.Printf("  Base URL:    http://localhost:%d/v1\n", cfg.Port)
+	fmt.Printf("  Listening:   %s://%s:%d\n", scheme, cfg.Host, ln.Addr().(*net.TCPAddr).Port)
+	fmt.Printf("  Base URL:    %s://localhost:%d/v1\n", scheme, cfg.Port)
+	if cfg.TLSCert != "" {
+		fmt.Printf("  TLS:         enabled (hot-reload: %s)\n", cfg.TLSCert)
+	}
 	fmt.Printf("  API key:     %s%s\n", maskKey(resolvedAPIKey),
 		map[bool]string{true: "  (locked by flag/env)", false: "  (mutable in admin UI)"}[apiKeyLocked])
 	if cfg.AdminEnabled {
@@ -199,7 +224,7 @@ func Run() {
 		if cfg.AdminToken != "" {
 			authMode = "token auth"
 		}
-		fmt.Printf("  Admin UI:    http://localhost:%d/admin  (%s)\n", cfg.Port, authMode)
+		fmt.Printf("  Admin UI:    %s://localhost:%d/admin  (%s)\n", scheme, cfg.Port, authMode)
 	}
 	fmt.Printf("  DB:          %s\n", cfg.DBPath)
 	fmt.Printf("  Models:      %v\n", modelNames)
@@ -217,8 +242,14 @@ func Run() {
 	fmt.Println()
 	warnEnvProxyIgnored()
 
-	if err := server.Serve(ln); err != nil {
-		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
+	var serveErr error
+	if server.TLSConfig != nil {
+		serveErr = server.ServeTLS(ln, "", "")
+	} else {
+		serveErr = server.Serve(ln)
+	}
+	if serveErr != nil {
+		fmt.Fprintf(os.Stderr, "server error: %v\n", serveErr)
 		os.Exit(1)
 	}
 }

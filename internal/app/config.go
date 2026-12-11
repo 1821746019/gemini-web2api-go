@@ -9,6 +9,8 @@ import (
 type Config struct {
 	Port           int    `json:"port"`
 	Host           string `json:"host"`
+	TLSCert        string `json:"tls_cert"`
+	TLSKey         string `json:"tls_key"`
 	RetryAttempts  int    `json:"retry_attempts"`
 	RetryDelaySec  int    `json:"retry_delay_sec"`
 	RequestTimeout int    `json:"request_timeout_sec"`
