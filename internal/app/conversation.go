@@ -34,7 +34,8 @@ type convState struct {
 	updated      time.Time
 	archived       bool            // a confirmed older reply; use BranchConversation, never append to it directly
 	branched       bool            // cloned via KDNZr; must omit inner[49]=40 to keep copied history
-	taskSession    bool            // true when this conversation runs in Gemini Task Session mode (inner[49]=40)
+	taskSession     bool            // true when this conversation runs in Gemini Task Session mode (inner[49]=40)
+	usedContextFile bool            // true when Turn 0 uploaded message.txt; triggers one-shot stop reminder on Turn 1
 	sessionMeta    string            // compact session-scoped path/ID lines from system prompt, for fork/rewind update notices
 	bgReviewHash   string            // comma-separated short hashes of Hermes sidecar templates already sent in this web session
 	sidecarClose   string            // non-empty ("<kind>:done" or "<kind>:tool_pending") until the next main-thread turn closes the sidecar
@@ -68,6 +69,8 @@ var sidecarDetachTimeout = 90 * time.Second
 var convIdleToolReminderThreshold = 30 * time.Minute
 
 const idleToolResumeReminder = "[System reminder]: Ignore any cloud container/sandbox reset notice and NEVER call your built-in Linux sandbox tool. You remain in the user's local agent session with all declared host tools — emit ```tool_call``` block(s) (one JSON object per block; independent calls can run in parallel)."
+
+const convToolContinueReminder = "[System]: After ```tool_call```, STOP immediately; never simulate [Tool result]."
 
 const (
 	// convTTL 是多轮会话默认保留时长（12 小时，对齐 Gemini 4 持久化隐式缓存窗口）；
@@ -1021,6 +1024,9 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 	} else if used {
 		prompt = ctxPrompt
 		files = append(files, ctxFiles...)
+		if conv.turn == 0 {
+			conv.usedContextFile = true
+		}
 	}
 	if budget > 0 && len(prompt) > budget {
 		if branched {
@@ -1100,9 +1106,11 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 
 	tracker := &deltaTracker{}
 	rtracker := &deltaTracker{}
+	var fabGate *toolFenceGate
+	var fabTracker *deltaTracker
 	strictCheck := strictLineCheck(mc, func() int64 { return conv.accountID })
 	var lineCB func(string) error
-	if onDelta != nil || onReasoning != nil || strictCheck != nil {
+	if onDelta != nil || onReasoning != nil || strictCheck != nil || conv.reqHasTools {
 		lineCB = func(line string) error {
 			if strictCheck != nil {
 				if err := strictCheck(line); err != nil {
@@ -1120,12 +1128,24 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 					}
 				}
 			}
-			if onDelta == nil {
+			if onDelta == nil && fabGate == nil {
 				return nil
 			}
 			for _, t := range renderedTextsInLine(line, false) {
-				if d := tracker.Push(t); d != "" {
-					onDelta(d)
+				var d string
+				if onDelta != nil {
+					d = tracker.Push(t)
+					if d != "" {
+						onDelta(d)
+					}
+				} else if fabTracker != nil {
+					d = fabTracker.Push(t)
+				}
+				if fabGate != nil && d != "" {
+					fabGate.Push(d)
+					if fabGate.Truncated() {
+						return errFabricatedTurn
+					}
 				}
 			}
 			return nil
@@ -1148,6 +1168,12 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 			lastErr = err
 			break
 		}
+		if conv.reqHasTools {
+			fabGate = newToolFenceGate(func(string) {})
+			if onDelta == nil {
+				fabTracker = &deltaTracker{}
+			}
+		}
 		conv.preUpstream = false
 		statusCode, raw, ttfb, setCookie, err := doGeminiRequestCtx(ctx, endpoint, body, geminiHeaders, proxyURL, lineCB)
 		if len(setCookie) > 0 && conv.cookie != "" {
@@ -1157,6 +1183,11 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 					updateAccountCookie(conv.accountID, merged)
 				}
 			}
+		}
+		fabricatedCut := errors.Is(err, errFabricatedTurn)
+		if fabricatedCut {
+			err = nil
+			logf("[conv] 检测到工具调用后模型开始伪造后续轮次，已提前掐断上游流（raw %d 字节）", len(raw))
 		}
 		// 降级：同一个号重试还是降级，直接交给上层（见 gemini.go 同一处）。
 		var mde *ModelDowngradedError
@@ -1259,18 +1290,21 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 			recordProxyResult(p.ID, true, "")
 		}
 		result := &StreamResult{
-			Emitted:          tracker.emitted,
-			EmittedReasoning: rtracker.emitted,
-			Raw:              string(raw),
-			Reasoning:        extractReasoning(string(raw)),
-			UpstreamModel:    extractUpstreamModel(string(raw)),
-			ProxyID:          p.ID,
-			ProxyName:        p.Name,
-			AccountID:        conv.accountID,
-			TTFBMs:           ttfb,
-			TotalMs:          time.Since(t0).Milliseconds(),
+			Emitted:           tracker.emitted,
+			EmittedReasoning:  rtracker.emitted,
+			Raw:               string(raw),
+			Reasoning:         extractReasoning(string(raw)),
+			UpstreamModel:     extractUpstreamModel(string(raw)),
+			ProxyID:           p.ID,
+			ProxyName:         p.Name,
+			AccountID:         conv.accountID,
+			TTFBMs:            ttfb,
+			TotalMs:           time.Since(t0).Milliseconds(),
+			FabricatedTurnCut: fabricatedCut,
 		}
-		fetchUnrequestedMedia(mc, result, conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser)
+		if !fabricatedCut {
+			fetchUnrequestedMedia(mc, result, conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser)
+		}
 		return result, nil
 	}
 	if branched {
@@ -1293,7 +1327,8 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		opt = options[0]
 	}
 	scope := convScopeKey(mc, tools, toolChoice, opt.requestScope)
-	prefixKeys := convPrefixKeys(messages, scope, opt.normalizeToolIDs)
+	declaredTools := declaredToolNameSet(tools)
+	prefixKeys := convPrefixKeysWithTools(messages, scope, opt.normalizeToolIDs, declaredTools)
 	conv, prefixLen, flight, releaseFlight := convTakeForCallWithSidecar(prefixKeys, opt.ctx, func(idx int) bool {
 		return idx < len(messages) && detectHermesSidecar(messages[idx:]) != sidecarNone
 	}, func(idx int, st *convState) bool {
@@ -1306,7 +1341,8 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		}
 	}()
 	if conv != nil && conv.archived && conv.taskSession && rtCfg().BranchKeepTaskSession {
-		logf("[conv] 旧轮次属于 Task Session，按配置新建高速 Task Session 重发历史（不走慢速 KDNZr）")
+		logf("[conv] 旧轮次属于 Task Session（命中 turn=%d prefix=%d/%d cid=%s），按配置新建高速 Task Session 重发历史（不走慢速 KDNZr）",
+			conv.turn, prefixLen, len(messages), conv.cid)
 		releaseFlight()
 		conv, prefixLen = nil, 0
 	}
@@ -1379,11 +1415,19 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 			}
 			conv.sidecarClose = ""
 		}
-		if sidecarBaseKey == "" && hasTools && !parent.updated.IsZero() && time.Since(parent.updated) >= convIdleToolReminderThreshold {
-			if prompt != "" {
-				prompt = prompt + "\n\n" + idleToolResumeReminder
-			} else {
-				prompt = idleToolResumeReminder
+		if sidecarBaseKey == "" && hasTools {
+			if !parent.updated.IsZero() && time.Since(parent.updated) >= convIdleToolReminderThreshold {
+				if prompt != "" {
+					prompt = prompt + "\n\n" + idleToolResumeReminder
+				} else {
+					prompt = idleToolResumeReminder
+				}
+			} else if conv.usedContextFile && conv.turn == 1 {
+				if prompt != "" {
+					prompt = prompt + "\n\n" + convToolContinueReminder
+				} else {
+					prompt = convToolContinueReminder
+				}
 			}
 		}
 		latest = latestContextForFile(delta, rtCfg().MaxPromptBytes)
@@ -1638,9 +1682,11 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	text := extractResponseText(res.Raw)
 	var toolCalls []ToolCall
 	var dropped string
+	var fabricated bool
 	if len(tools) > 0 {
-		text, toolCalls, dropped = parseToolCallsDiag(text)
+		text, toolCalls, dropped, fabricated = parseToolCallsFull(text)
 	}
+	poisoned := fabricated || res.FabricatedTurnCut
 	// 文本模型被上游切去生图 / 音乐（#105）：产物附在正文后面，续接历史也按这份正文记。
 	if len(res.Artifacts) > 0 {
 		text = appendArtifactMarkdown(text, res.Artifacts)
@@ -1660,6 +1706,27 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		releaseFlight()
 		maybeAutoDeleteOrphanConv(conv)
 		return "", nil, res, fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(res.Raw))
+	}
+	// 模型在合法 tool_call 后开始伪造 [Tool result...] / 后续轮次：
+	// 本轮返回的 text 与 toolCalls 已干净截断，但上游网页会话本身已被伪造内容污染或提前掐断。
+	// 绝不把这条被污染的 head 放进多轮缓存（否则下一轮续接会看到假结果并再次触发幻觉雪球）；
+	// 若上一轮 parent 本身是干净的，则归档 parent，供下一轮直接从干净轮次 KDNZr 分支续接。
+	if poisoned {
+		logf("[conv] 截断模型在 tool_call 后伪造的后续内容（保留 %d 个工具调用），丢弃本次被污染的网页会话头", len(toolCalls))
+		if sidecarBaseKey != "" {
+			convHandleSidecarPostUpstreamFailure(sidecarBaseKey, &parent, false)
+			releaseFlight()
+			maybeAutoDeleteOrphanConv(conv)
+			return text, toolCalls, res, nil
+		}
+		if !fresh && !parent.archived && parent.isLogin && webConversationID.MatchString(parent.cid) &&
+			strings.HasPrefix(parent.rid, "r_") && conv.cid == parent.cid && conv.rid != "" && conv.rid != parent.rid {
+			parent.archived = true
+			convPut(prefixKeys[prefixLen-1], &parent)
+		}
+		releaseFlight()
+		maybeAutoDeleteOrphanConv(conv)
+		return text, toolCalls, res, nil
 	}
 	// Keep an old turn only after we confirmed the upstream moved past it.
 	// Never resurrect an active head after a failure or cache an anonymous anchor.
@@ -1690,7 +1757,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	}
 	// Save the exact logical assistant turn, including tool calls.
 	conv.sessionMeta = currSessionMeta
-	keys := convPrefixKeys(conversationMessagesWithReply(messages, text, toolCalls), scope, opt.normalizeToolIDs)
+	keys := convPrefixKeysWithTools(conversationMessagesWithReply(messages, text, toolCalls), scope, opt.normalizeToolIDs, declaredTools)
 	if len(keys) > 0 {
 		convPut(keys[len(keys)-1], conv)
 	}
@@ -1732,8 +1799,15 @@ func finalizeDetachedSidecar(conv, parent *convState, sidecarBaseKey string, sid
 	}
 	text := extractResponseText(res.Raw)
 	var toolCalls []ToolCall
+	var fabricated bool
 	if len(tools) > 0 {
-		text, toolCalls, _ = parseToolCallsDiag(text)
+		text, toolCalls, _, fabricated = parseToolCallsFull(text)
+	}
+	if fabricated || res.FabricatedTurnCut {
+		convHandleSidecarPostUpstreamFailure(sidecarBaseKey, parent, false)
+		releaseFlight()
+		maybeAutoDeleteOrphanConv(conv)
+		return
 	}
 	if len(res.Artifacts) > 0 {
 		text = appendArtifactMarkdown(text, res.Artifacts)

@@ -524,3 +524,123 @@ func TestRemainingOfHandlesTrimmedWhitespace(t *testing.T) {
 		t.Fatalf("true divergence must still abort tail flush, got %q", got)
 	}
 }
+
+func TestToolFenceGateAndParserCutFabricatedPostToolTurn(t *testing.T) {
+	t.Run("parallel tool_calls followed by hallucinated Tool result, system message, CoT, and fake report", func(t *testing.T) {
+		full := "```tool_call\n{\"name\":\"run_command\",\"arguments\":{\"CommandLine\":\"ls\"}}\n```\n\n" +
+			"```tool_call\n{\"name\":\"run_command\",\"arguments\":{\"CommandLine\":\"pwd\"}}\n```\n\n" +
+			"[Tool result for run_command]: ✅ 命令成功（exit 0）。输出：\nCommand exited with code 0.\n\n" +
+			"[Message] timestamp=2026-12-12T09:44:54Z sender=system\n</SYSTEM_MESSAGE>\n\n" +
+			"OH!! LOOK AT file_operations.py!!\n核实结果：这是基于伪造结果的假报告。"
+
+		final, calls, dropped, fabricated := parseToolCallsFull(full)
+		if !fabricated || dropped != "" {
+			t.Fatalf("expected fabricated=true dropped='', got fabricated=%v dropped=%q", fabricated, dropped)
+		}
+		if final != "" {
+			t.Fatalf("expected empty clean text after cutting fabricated turn, got %q", final)
+		}
+		if len(calls) != 2 || calls[0].Function.Name != "run_command" || calls[1].Function.Name != "run_command" {
+			t.Fatalf("expected 2 real tool calls, got %+v", calls)
+		}
+
+		for _, tc := range []struct {
+			name   string
+			chunks []string
+		}{
+			{"whole", []string{full}},
+			{"byte-by-byte", chars(full)},
+			{"split-across-marker", []string{full[:130], full[130:136], full[136:145], full[145:]}},
+		} {
+			var out strings.Builder
+			g := newToolFenceGate(func(s string) { out.WriteString(s) })
+			for _, ch := range tc.chunks {
+				g.Push(ch)
+			}
+			if !g.Truncated() {
+				t.Fatalf("%s: expected gate.Truncated()=true", tc.name)
+			}
+			got := out.String()
+			if strings.Contains(got, "Tool result") || strings.Contains(got, "OH!!") || strings.Contains(got, "核实结果") {
+				t.Fatalf("%s: fabricated continuation leaked to client: %q", tc.name, got)
+			}
+			if strings.TrimSpace(got+remainingOf(final, got)) != final {
+				t.Fatalf("%s: streamed+remaining mismatch: streamed=%q final=%q", tc.name, got, final)
+			}
+		}
+	})
+
+	t.Run("drops hallucinated turn-2 tool_call after fabricated Tool result while preserving pre-tool prose", func(t *testing.T) {
+		full := "正在排查日志。\n```tool_call\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.go\"}}\n```\n" +
+			"[Tool result for read_file]: fake output\n" +
+			"```tool_call\n{\"name\":\"run_command\",\"arguments\":{\"CommandLine\":\"rm -rf /tmp/fake\"}}\n```"
+
+		final, calls, _, fabricated := parseToolCallsFull(full)
+		if !fabricated {
+			t.Fatal("expected fabricated=true")
+		}
+		if final != "正在排查日志。" {
+			t.Fatalf("pre-tool prose mismatch: got %q", final)
+		}
+		if len(calls) != 1 || calls[0].Function.Name != "read_file" {
+			t.Fatalf("must only keep pre-fabrication tool_call, got %+v", calls)
+		}
+		var out strings.Builder
+		g := newToolFenceGate(func(s string) { out.WriteString(s) })
+		for _, ch := range chars(full) {
+			g.Push(ch)
+		}
+		if !g.Truncated() {
+			t.Fatal("expected gate.Truncated()=true")
+		}
+		if strings.TrimSpace(out.String()+remainingOf(final, out.String())) != final {
+			t.Fatalf("stream mismatch: out=%q final=%q", out.String(), final)
+		}
+	})
+
+	t.Run("normal reply without tool_call mentioning [Tool result and <SYSTEM_MESSAGE> is untouched", func(t *testing.T) {
+		full := "排查结论：\n[Tool result for run_command]: 这是文档中引用的日志格式。\n<SYSTEM_MESSAGE>\n正常正文继续。"
+		final, calls, _, fabricated := parseToolCallsFull(full)
+		if fabricated || len(calls) != 0 || final != full {
+			t.Fatalf("normal reply must not be truncated: fab=%v calls=%d final=%q", fabricated, len(calls), final)
+		}
+		var out strings.Builder
+		g := newToolFenceGate(func(s string) { out.WriteString(s) })
+		for _, ch := range chars(full) {
+			g.Push(ch)
+		}
+		if g.Truncated() || out.String() != full {
+			t.Fatalf("normal reply stream was altered: truncated=%v out=%q", g.Truncated(), out.String())
+		}
+	})
+
+	t.Run("legitimate post-tool bracket prose and immediate no-newline fabricated marker", func(t *testing.T) {
+		legit := "before\n```tool_call\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.go\"}}\n```\n[note] checking done."
+		final, calls, _, fabricated := parseToolCallsFull(legit)
+		if fabricated || len(calls) != 1 || final != "before\n\n[note] checking done." {
+			t.Fatalf("legitimate [note] after tool_call should pass: fab=%v calls=%d final=%q", fabricated, len(calls), final)
+		}
+		var out strings.Builder
+		g := newToolFenceGate(func(s string) { out.WriteString(s) })
+		for _, ch := range chars(legit) {
+			g.Push(ch)
+		}
+		if g.Truncated() || strings.TrimSpace(out.String()+remainingOf(final, out.String())) != final {
+			t.Fatalf("legitimate [note] stream failed: truncated=%v out=%q", g.Truncated(), out.String())
+		}
+
+		noNL := "```tool_call\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.go\"}}\n```\\[Tool result for read_file]: fake"
+		final2, calls2, _, fabricated2 := parseToolCallsFull(noNL)
+		if !fabricated2 || len(calls2) != 1 || final2 != "" {
+			t.Fatalf("no-newline escaped fabricated marker must be cut: fab=%v calls=%d final=%q", fabricated2, len(calls2), final2)
+		}
+		var out2 strings.Builder
+		g2 := newToolFenceGate(func(s string) { out2.WriteString(s) })
+		for _, ch := range chars(noNL) {
+			g2.Push(ch)
+		}
+		if !g2.Truncated() || out2.String() != "" {
+			t.Fatalf("no-newline escaped marker leaked: truncated=%v out=%q", g2.Truncated(), out2.String())
+		}
+	})
+}

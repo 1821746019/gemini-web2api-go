@@ -2245,3 +2245,291 @@ func TestIdleContinuationInjectsSandboxOverrideReminderOnce(t *testing.T) {
 		t.Fatalf("follow-up after idle recovery must not repeat idle reminder, got %q", sentPrompts[4])
 	}
 }
+
+type chunkedTestBody struct {
+	chunks [][]byte
+	idx    int
+	reads  int
+	closed bool
+}
+
+func (b *chunkedTestBody) Read(p []byte) (int, error) {
+	if b.closed || b.idx >= len(b.chunks) {
+		return 0, io.EOF
+	}
+	b.reads++
+	n := copy(p, b.chunks[b.idx])
+	if n < len(b.chunks[b.idx]) {
+		b.chunks[b.idx] = b.chunks[b.idx][n:]
+	} else {
+		b.idx++
+	}
+	return n, nil
+}
+
+func (b *chunkedTestBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestCallGeminiConvEarlyCutsFabricatedPostToolTurnAndProtectsCache(t *testing.T) {
+	resetConversationTestState(t)
+	id := addTestAccount(t, "fab-cut-acct")
+	bindAccountProxy(id, 99901202)
+	acct := accountByID(id)
+	xsrfMu.Lock()
+	xsrfCache[xsrfKey(acct.Cookie, 0)] = xsrfEntry{token: "tok-ok", fetched: time.Now()}
+	xsrfMu.Unlock()
+	t.Cleanup(func() { invalidateXSRF(acct.Cookie) })
+
+	mc := Models["gemini-3.5-flash-lite"]
+	tools := conversationTestTools()
+	const webCID = "c_0123456789abcdef"
+
+	// Seed clean Turn 0 in convStore under the exact convScope so Turn 1 hits continuation with tool results.
+	scope := convScopeKey(mc, tools, "auto", "thread-fab")
+	h0 := []map[string]interface{}{{"role": "user", "content": "check logs"}}
+	t0Calls := []ToolCall{{ID: "c0", Type: "function", Function: ToolCallFunction{Name: "read_file", Arguments: `{"path":"a.go"}`}}}
+	t0Keys := convPrefixKeys(conversationMessagesWithReply(h0, "", t0Calls), scope, false)
+	convPut(t0Keys[len(t0Keys)-1], &convState{
+		cid:             webCID,
+		rid:             "r_0",
+		rcid:            "rc_0",
+		turn:            1,
+		cookie:          acct.Cookie,
+		sapisid:         extractSAPISID(acct.Cookie),
+		isLogin:         true,
+		accountID:       id,
+		proxyID:         99901202,
+		proxyURL:        "http://upload-test.invalid",
+		updated:         time.Now(),
+		usedContextFile: true,
+	})
+
+	var sawPrompt string
+	var bodyRef *chunkedTestBody
+	frame1 := conversationTestRawWithIDs(t, "```tool_call\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"b.go\"}}\n```", webCID, "r_1", "rc_1")
+	frame2 := conversationTestRawWithIDs(t, "```tool_call\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"b.go\"}}\n```\n\n[Tool result for read_file]: fake output", webCID, "r_1", "rc_1")
+	frame3 := conversationTestRawWithIDs(t, "```tool_call\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"b.go\"}}\n```\n\n[Tool result for read_file]: fake output\nOH!! fake CoT\n假报告", webCID, "r_1", "rc_1")
+
+	withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(r.Body)
+		if strings.Contains(r.URL.Path, "StreamGenerate") {
+			vals, _ := url.ParseQuery(string(raw))
+			sawPrompt = vals.Get("f.req")
+			bodyRef = &chunkedTestBody{
+				chunks: [][]byte{[]byte(frame1 + "\n"), []byte(frame2 + "\n"), []byte(frame3 + "\n")},
+			}
+			return &http.Response{
+				StatusCode: 200,
+				Header:     make(http.Header),
+				Body:       bodyRef,
+				Request:    r,
+			}, nil
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(")]}'\n[]")), Request: r}, nil
+	})
+	rtMu.Lock()
+	prevRT := rtVal
+	rtVal.RetryAttempts = 1
+	rtVal.AutoDeleteConversation = false
+	rtMu.Unlock()
+	t.Cleanup(func() {
+		rtMu.Lock()
+		rtVal = prevRT
+		rtMu.Unlock()
+	})
+
+	h1 := append(append([]map[string]interface{}{}, h0...),
+		map[string]interface{}{"role": "assistant", "content": "", "tool_calls": conversationCallMaps(t0Calls)},
+		map[string]interface{}{"role": "tool", "name": "read_file", "tool_call_id": "c0", "content": "real output"},
+	)
+	var clientOut strings.Builder
+	gate := newToolFenceGate(func(s string) { clientOut.WriteString(s) })
+	text, calls, res, err := callGeminiConv(h1, mc, tools, "auto", gate.Push, nil, conversationOptions{requestScope: "thread-fab"})
+	if err != nil {
+		t.Fatalf("expected early-cut fabricated turn to succeed cleanly, got %v", err)
+	}
+	if !strings.Contains(sawPrompt, "After ```tool_call```, STOP immediately") {
+		t.Fatalf("tool continuation prompt should include convToolContinueReminder, got %q", sawPrompt)
+	}
+	if res == nil || !res.FabricatedTurnCut {
+		t.Fatalf("expected FabricatedTurnCut=true, got %+v", res)
+	}
+	if bodyRef == nil || bodyRef.reads >= 3 || !bodyRef.closed {
+		t.Fatalf("expected upstream stream to abort before reading frame3, reads=%d closed=%v", bodyRef.reads, bodyRef.closed)
+	}
+	if text != "" || clientOut.String() != "" {
+		t.Fatalf("fabricated turn text must not leak: text=%q streamed=%q", text, clientOut.String())
+	}
+	if len(calls) != 1 || calls[0].Function.Name != "read_file" || !strings.Contains(calls[0].Function.Arguments, "b.go") {
+		t.Fatalf("expected 1 real tool call for b.go, got %+v", calls)
+	}
+
+	// Verify Turn 0 parent is archived (clean anchor for future branch) and poisoned Turn 1 head is NOT cached.
+	t1Keys := convPrefixKeys(conversationMessagesWithReply(h1, text, calls), scope, false)
+	convMu.Lock()
+	p0 := convStore[t0Keys[len(t0Keys)-1]]
+	p1 := convStore[t1Keys[len(t1Keys)-1]]
+	convMu.Unlock()
+	if p0 == nil || !p0.archived {
+		t.Fatalf("expected clean Turn 0 parent to be archived, got %+v", p0)
+	}
+	if p1 != nil {
+		t.Fatalf("poisoned Turn 1 head must NOT be cached in convStore, got %+v", p1)
+	}
+
+	// Normal Turn 1 without prior message.txt upload must NOT append convToolContinueReminder.
+	scopeNormal := convScopeKey(mc, tools, "auto", "thread-normal")
+	normalKeys := convPrefixKeys(conversationMessagesWithReply(h0, "", t0Calls), scopeNormal, false)
+	convPut(normalKeys[len(normalKeys)-1], &convState{
+		cid:             "c_fedcba9876543210",
+		rid:             "r_0",
+		rcid:            "rc_0",
+		turn:            1,
+		cookie:          acct.Cookie,
+		sapisid:         extractSAPISID(acct.Cookie),
+		isLogin:         true,
+		accountID:       id,
+		proxyID:         99901202,
+		proxyURL:        "http://upload-test.invalid",
+		updated:         time.Now(),
+		usedContextFile: false,
+	})
+	sawPrompt = ""
+	if _, _, _, err := callGeminiConv(h1, mc, tools, "auto", nil, nil, conversationOptions{requestScope: "thread-normal"}); err != nil {
+		t.Fatalf("normal Turn 1 failed: %v", err)
+	}
+	if strings.Contains(sawPrompt, convToolContinueReminder) {
+		t.Fatalf("normal Turn 1 without message.txt must not append convToolContinueReminder, got %q", sawPrompt)
+	}
+}
+
+func TestCallGeminiConvMatchesHermesExpandedAndRoutedToolCallBatches(t *testing.T) {
+	hermesTools := []map[string]interface{}{
+		{"type": "function", "function": map[string]interface{}{"name": "read_file", "parameters": map[string]interface{}{"type": "object"}}},
+		{"type": "function", "function": map[string]interface{}{"name": "tool_call", "parameters": map[string]interface{}{"type": "object"}}},
+	}
+
+	t.Run("expand_local_tool_batches splits multi-entry tool_call with new child ID", func(t *testing.T) {
+		resetConversationTestState(t)
+		var turns []int
+		stubConversationTestTurn(t, func(prompt string, _ ModelConfig, st *convState) (*StreamResult, error) {
+			turns = append(turns, st.turn)
+			switch len(turns) {
+			case 1:
+				st.cid, st.rid, st.rcid = "c_0123456789abcdef", "r_1", "rc_1"
+				st.turn = 1
+				raw := "```tool_call\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}\n```\n" +
+					"```tool_call\n{\"name\":\"tool_call\",\"arguments\":{\"calls\":[{\"name\":\"session_search\",\"arguments\":{\"around_message_id\":57035,\"session_id\":\"s1\",\"window\":6}},{\"name\":\"session_search\",\"arguments\":{\"around_message_id\":57245,\"session_id\":\"s2\",\"window\":3}}]}}\n```"
+				return &StreamResult{Raw: conversationTestRawWithIDs(t, raw, st.cid, st.rid, st.rcid)}, nil
+			case 2:
+				if st.cid != "c_0123456789abcdef" || st.turn != 1 {
+					t.Fatalf("expected warm continuation on c_0123456789abcdef turn=1, got cid=%q turn=%d", st.cid, st.turn)
+				}
+				st.rid, st.rcid = "r_2", "rc_2"
+				st.turn = 2
+				return &StreamResult{Raw: conversationTestRawWithIDs(t, "final answer", st.cid, st.rid, st.rcid)}, nil
+			default:
+				t.Fatalf("unexpected upstream turn %d", len(turns))
+				return nil, nil
+			}
+		})
+
+		mc := Models["gemini-3.5-flash-lite"]
+		h1 := []map[string]interface{}{{"role": "user", "content": "check hull replication"}}
+		_, calls, _, err := callGeminiConv(h1, mc, hermesTools, "auto", nil, nil)
+		if err != nil {
+			t.Fatalf("turn 0 failed: %v", err)
+		}
+		if len(calls) != 2 || calls[0].Function.Name != "read_file" || calls[1].Function.Name != "tool_call" {
+			t.Fatalf("unexpected turn 0 calls: %+v", calls)
+		}
+
+		// Simulate Hermes expand_local_tool_batches: split calls[1] into two single-entry tool_call items
+		// and mint a brand-new 12-hex call_id for the second entry.
+		replayedCalls := []interface{}{
+			conversationTestCall(calls[0].ID, "read_file", `{"path":"README.md"}`),
+			conversationTestCall(calls[1].ID, "tool_call", `{"calls": [{"name": "session_search", "arguments": {"around_message_id": 57035, "session_id": "s1", "window": 6}}]}`),
+			conversationTestCall("call_cb155c8b46fc", "tool_call", `{"calls": [{"name": "session_search", "arguments": {"around_message_id": 57245, "session_id": "s2", "window": 3}}]}`),
+		}
+		h2 := []map[string]interface{}{
+			{"role": "user", "content": "check hull replication"},
+			{"role": "assistant", "content": "", "tool_calls": replayedCalls},
+			{"role": "tool", "tool_call_id": calls[0].ID, "name": "read_file", "content": "readme body"},
+			{"role": "tool", "tool_call_id": calls[1].ID, "name": "session_search", "content": "scroll 1"},
+			{"role": "tool", "tool_call_id": "call_cb155c8b46fc", "name": "session_search", "content": "scroll 2"},
+		}
+		text, _, _, err := callGeminiConv(h2, mc, hermesTools, "auto", nil, nil)
+		if err != nil {
+			t.Fatalf("turn 1 failed: %v", err)
+		}
+		if text != "final answer" || len(turns) != 2 || turns[0] != 0 || turns[1] != 1 {
+			t.Fatalf("expected seamless turn=1 continuation, text=%q turns=%v", text, turns)
+		}
+	})
+
+	t.Run("_route_deferred_call wraps direct deferred tool into tool_call envelope", func(t *testing.T) {
+		resetConversationTestState(t)
+		var turns []int
+		stubConversationTestTurn(t, func(prompt string, _ ModelConfig, st *convState) (*StreamResult, error) {
+			turns = append(turns, st.turn)
+			if len(turns) == 1 {
+				st.cid, st.rid, st.rcid = "c_1111222233334444", "r_1", "rc_1"
+				st.turn = 1
+				raw := "```tool_call\n{\"name\":\"session_search\",\"arguments\":{\"query\":\"hull\"}}\n```"
+				return &StreamResult{Raw: conversationTestRawWithIDs(t, raw, st.cid, st.rid, st.rcid)}, nil
+			}
+			st.rid, st.rcid = "r_2", "rc_2"
+			st.turn = 2
+			return &StreamResult{Raw: conversationTestRawWithIDs(t, "routed ok", st.cid, st.rid, st.rcid)}, nil
+		})
+
+		mc := Models["gemini-3.5-flash-lite"]
+		h1 := []map[string]interface{}{{"role": "user", "content": "search hull"}}
+		_, calls, _, err := callGeminiConv(h1, mc, hermesTools, "auto", nil, nil)
+		if err != nil || len(calls) != 1 {
+			t.Fatalf("turn 0 failed: calls=%+v err=%v", calls, err)
+		}
+		h2 := []map[string]interface{}{
+			{"role": "user", "content": "search hull"},
+			{"role": "assistant", "content": "", "tool_calls": []interface{}{
+				conversationTestCall(calls[0].ID, "tool_call", `{"calls":[{"name":"session_search","arguments":{"query":"hull"}}]}`),
+			}},
+			{"role": "tool", "tool_call_id": calls[0].ID, "name": "session_search", "content": "hits"},
+		}
+		text, _, _, err := callGeminiConv(h2, mc, hermesTools, "auto", nil, nil)
+		if err != nil || text != "routed ok" || len(turns) != 2 || turns[1] != 1 {
+			t.Fatalf("expected routed deferred call continuation hit, text=%q turns=%v err=%v", text, turns, err)
+		}
+	})
+
+	t.Run("distinct inner arguments or declared tool IDs still diverge", func(t *testing.T) {
+		declared := declaredToolNameSet(hermesTools)
+		base := []map[string]interface{}{
+			{"role": "assistant", "content": "", "tool_calls": []interface{}{
+				conversationTestCall("call_a", "read_file", `{"path":"a"}`),
+				conversationTestCall("call_b", "tool_call", `{"calls":[{"name":"session_search","arguments":{"q":"1"}}]}`),
+			}},
+		}
+		diffArg := []map[string]interface{}{
+			{"role": "assistant", "content": "", "tool_calls": []interface{}{
+				conversationTestCall("call_a", "read_file", `{"path":"a"}`),
+				conversationTestCall("call_b", "tool_call", `{"calls":[{"name":"session_search","arguments":{"q":"2"}}]}`),
+			}},
+		}
+		diffDeclaredID := []map[string]interface{}{
+			{"role": "assistant", "content": "", "tool_calls": []interface{}{
+				conversationTestCall("call_OTHER", "read_file", `{"path":"a"}`),
+				conversationTestCall("call_b", "tool_call", `{"calls":[{"name":"session_search","arguments":{"q":"1"}}]}`),
+			}},
+		}
+		kBase := convPrefixKeysWithTools(base, "s", false, declared)[0]
+		if kBase == convPrefixKeysWithTools(diffArg, "s", false, declared)[0] {
+			t.Fatal("different inner tool_call arguments must produce different prefix keys")
+		}
+		if kBase == convPrefixKeysWithTools(diffDeclaredID, "s", false, declared)[0] {
+			t.Fatal("different declared tool IDs must still produce different prefix keys")
+		}
+	})
+}

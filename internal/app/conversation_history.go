@@ -323,20 +323,170 @@ func systemContextDiff(prevMeta, currMeta string) string {
 	return "[System context update]:\n" + strings.Join(changed, "\n")
 }
 
+func declaredToolNameSet(tools []map[string]interface{}) map[string]bool {
+	if len(tools) == 0 {
+		return nil
+	}
+	names := make(map[string]bool, len(tools))
+	for _, tool := range tools {
+		fn := tool
+		if t, ok := tool["type"].(string); ok && t == "function" {
+			if f, ok := tool["function"].(map[string]interface{}); ok {
+				fn = f
+			}
+		}
+		if name := getStr(fn, "name"); name != "" {
+			names[name] = true
+		}
+	}
+	return names
+}
+
+// unwrapToolCallBridgeEntries flattens Hermes's deferred-tool bridge envelope
+// (`name == "tool_call"`, arguments `{"calls": [{"name": ..., "arguments": ...}, ...]}`
+// or legacy `{"name": ..., "arguments": ...}`) into its logical inner tool calls.
+//
+// Hermes performs two in-place rewrites on assistant tool_calls before persisting and
+// replaying them on the next API turn:
+//  1. expand_local_tool_batches splits a multi-entry `tool_call(calls=[A, B])` into
+//     separate single-entry `tool_call(calls=[A])` + `tool_call(calls=[B])` calls and
+//     mints a fresh deterministic call_id for entries >= 1.
+//  2. _route_deferred_call wraps a direct call to an undeclared deferred tool `foo(A)`
+//     into `tool_call(calls=[{"name": "foo", "arguments": A}])`.
+//
+// Canonicalizing both shapes to the same flattened sequence (with cleared wire IDs on
+// bridge entries) keeps prefix hashes stable across turns without touching wire payloads.
+func unwrapToolCallBridgeEntries(argsJSON string) ([]ToolCall, bool) {
+	dec := json.NewDecoder(strings.NewReader(argsJSON))
+	dec.UseNumber()
+	var outer map[string]interface{}
+	if err := dec.Decode(&outer); err != nil || outer == nil {
+		return nil, false
+	}
+	var extra interface{}
+	if dec.Decode(&extra) != io.EOF {
+		return nil, false
+	}
+	rawCalls, hasCalls := outer["calls"]
+	if !hasCalls || rawCalls == nil {
+		name := strings.TrimSpace(getStr(outer, "name"))
+		if name == "" {
+			return nil, false
+		}
+		rawCalls = []interface{}{map[string]interface{}{"name": name, "arguments": outer["arguments"]}}
+	}
+	if s, ok := rawCalls.(string); ok {
+		d2 := json.NewDecoder(strings.NewReader(s))
+		d2.UseNumber()
+		var parsed interface{}
+		if err := d2.Decode(&parsed); err != nil {
+			return nil, false
+		}
+		rawCalls = parsed
+	}
+	if m, ok := rawCalls.(map[string]interface{}); ok {
+		rawCalls = []interface{}{m}
+	}
+	arr, ok := rawCalls.([]interface{})
+	if !ok || len(arr) == 0 {
+		return nil, false
+	}
+	out := make([]ToolCall, 0, len(arr))
+	for _, item := range arr {
+		entry, ok := item.(map[string]interface{})
+		if !ok {
+			return nil, false
+		}
+		name := strings.TrimSpace(getStr(entry, "name"))
+		if name == "" || name == "tool_call" {
+			return nil, false
+		}
+		rawArgs := entry["arguments"]
+		var canonArgs string
+		switch v := rawArgs.(type) {
+		case nil:
+			canonArgs = "{}"
+		case string:
+			trimmed := strings.TrimSpace(v)
+			if trimmed == "" {
+				canonArgs = "{}"
+			} else {
+				canonArgs = canonicalToolArguments(trimmed)
+			}
+		case map[string]interface{}:
+			b, err := json.Marshal(v)
+			if err != nil {
+				return nil, false
+			}
+			canonArgs = string(b)
+		default:
+			return nil, false
+		}
+		out = append(out, ToolCall{
+			ID:   "",
+			Type: "function",
+			Function: ToolCallFunction{
+				Name:      name,
+				Arguments: canonArgs,
+			},
+		})
+	}
+	return out, len(out) > 0
+}
+
+func canonicalPrefixToolCalls(calls []ToolCall, declaredTools map[string]bool) []ToolCall {
+	if len(calls) == 0 || !declaredTools["tool_call"] {
+		return calls
+	}
+	out := make([]ToolCall, 0, len(calls))
+	for _, call := range calls {
+		if call.Function.Name == "tool_call" {
+			if unwrapped, ok := unwrapToolCallBridgeEntries(call.Function.Arguments); ok {
+				out = append(out, unwrapped...)
+				continue
+			}
+		} else if !declaredTools[call.Function.Name] {
+			// Direct call to a deferred tool not listed in declaredTools: Hermes's
+			// _route_deferred_call wraps it in `tool_call(calls=[...])` before replay.
+			out = append(out, ToolCall{
+				ID:   "",
+				Type: call.Type,
+				Function: ToolCallFunction{
+					Name:      call.Function.Name,
+					Arguments: canonicalToolArguments(call.Function.Arguments),
+				},
+			})
+			continue
+		}
+		out = append(out, call)
+	}
+	return out
+}
+
 // Incremental hashing is linear in history size, even with many new messages.
 // JSON frames preserve message boundaries even when text contains separators.
 func convPrefixKeys(messages []map[string]interface{}, scope string, normalizeToolIDs ...bool) []string {
+	norm := len(normalizeToolIDs) > 0 && normalizeToolIDs[0]
+	return convPrefixKeysWithTools(messages, scope, norm, nil)
+}
+
+func convPrefixKeysWithTools(messages []map[string]interface{}, scope string, normalizeToolIDs bool, declaredTools map[string]bool) []string {
 	h := sha256.New()
 	h.Write([]byte(scope + "\n"))
 	var keys []string
 	messages = normalizeConversationMessages(messages)
-	if len(normalizeToolIDs) > 0 && normalizeToolIDs[0] {
+	if normalizeToolIDs {
 		messages = conversationWithoutWireIDs(messages)
 	}
 	for _, m := range messages {
 		frame := make(map[string]interface{}, len(m)+1)
 		for k, v := range m {
 			frame[k] = v
+		}
+		if declaredTools["tool_call"] && getStr(m, "role") == "assistant" {
+			if calls := conversationToolCalls(m["tool_calls"]); len(calls) > 0 {
+				frame["tool_calls"] = conversationCallMaps(canonicalPrefixToolCalls(calls, declaredTools))
+			}
 		}
 		var text string
 		if parts, ok := m["content"].([]interface{}); ok {

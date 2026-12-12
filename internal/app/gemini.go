@@ -366,6 +366,8 @@ type StreamResult struct {
 	// MediaErr 记媒体产物取回失败的原因：生成本身 200 了、但走 hNvQHb / 下载那步挂了。
 	// 调用方据此报错，而不是返回一个只有文字没有图的「半成功」。
 	MediaErr error
+	// FabricatedTurnCut 表示上游在输出合法 tool_call 后开始伪造后续轮次，已提前掐断上游流。
+	FabricatedTurnCut bool
 }
 
 // RateLimitError 表示所有 IP slot 都达到了限流上限。
@@ -1001,9 +1003,11 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 
 	tracker := &deltaTracker{}
 	rtracker := &deltaTracker{}
+	var fabGate *toolFenceGate
+	var fabTracker *deltaTracker
 	strictCheck := strictLineCheck(mc, func() int64 { return cookieID })
 	var lineCB func(string) error
-	if onDelta != nil || onReasoning != nil || strictCheck != nil {
+	if onDelta != nil || onReasoning != nil || strictCheck != nil || withTools {
 		lineCB = func(line string) error {
 			if strictCheck != nil {
 				if err := strictCheck(line); err != nil {
@@ -1022,12 +1026,24 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 					}
 				}
 			}
-			if onDelta == nil {
+			if onDelta == nil && fabGate == nil {
 				return nil
 			}
 			for _, t := range renderedTextsInLine(line, false) {
-				if d := tracker.Push(t); d != "" {
-					onDelta(d)
+				var d string
+				if onDelta != nil {
+					d = tracker.Push(t)
+					if d != "" {
+						onDelta(d)
+					}
+				} else if fabTracker != nil {
+					d = fabTracker.Push(t)
+				}
+				if fabGate != nil && d != "" {
+					fabGate.Push(d)
+					if fabGate.Truncated() {
+						return errFabricatedTurn
+					}
 				}
 			}
 			return nil
@@ -1050,6 +1066,12 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 			lastErr = err
 			break
 		}
+		if withTools {
+			fabGate = newToolFenceGate(func(string) {})
+			if onDelta == nil {
+				fabTracker = &deltaTracker{}
+			}
+		}
 		var statusCode int
 		var raw []byte
 		var ttfb int64
@@ -1066,6 +1088,11 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 				cookieStr = merged
 				updateAccountCookie(cookieID, merged)
 			}
+		}
+		fabricatedCut := errors.Is(err, errFabricatedTurn)
+		if fabricatedCut {
+			err = nil
+			logf("[stream] 检测到工具调用后模型开始伪造后续轮次，已提前掐断上游流（raw %d 字节）", len(raw))
 		}
 		// 降级不是出口或 cookie 的错，也不该重试：同一个号再发一次还是降级。
 		var mde *ModelDowngradedError
@@ -1225,22 +1252,23 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 		}
 		markCookieByStatus(cookieID, 200, "")
 		result := &StreamResult{
-			Emitted:          tracker.emitted,
-			EmittedReasoning: rtracker.emitted,
-			Raw:              string(raw),
-			Reasoning:        extractReasoning(string(raw)),
-			UpstreamModel:    extractUpstreamModel(string(raw)),
-			ProxyID:          picked.ID,
-			ProxyName:        picked.Name,
-			AccountID:        cookieID,
-			AccountLabel:     cookieLabel,
-			TTFBMs:           ttfb,
-			TotalMs:          time.Since(t0).Milliseconds(),
+			Emitted:           tracker.emitted,
+			EmittedReasoning:  rtracker.emitted,
+			Raw:               string(raw),
+			Reasoning:         extractReasoning(string(raw)),
+			UpstreamModel:     extractUpstreamModel(string(raw)),
+			ProxyID:           picked.ID,
+			ProxyName:         picked.Name,
+			AccountID:         cookieID,
+			AccountLabel:      cookieLabel,
+			TTFBMs:            ttfb,
+			TotalMs:           time.Since(t0).Milliseconds(),
+			FabricatedTurnCut: fabricatedCut,
 		}
 		// 媒体模型：生成的产物字节不在这条响应里，要用同一套 cookie / 出口再走一遍
 		// hNvQHb + 下载 host 取回。取不到就记 MediaErr，让上层报错而不是返回半成品。
 		// 生图被拒时没有图可取，跳过取回（否则白轮询 hNvQHb 十几秒），由 mediaReply 返回正文。
-		if (mc.Tool == toolImage && imageGenStarted(string(raw))) || mc.Tool == toolMusic || mc.Tool == toolVideo {
+		if !fabricatedCut && ((mc.Tool == toolImage && imageGenStarted(string(raw))) || mc.Tool == toolMusic || mc.Tool == toolVideo) {
 			mime := "image/png"
 			switch mc.Tool {
 			case toolMusic:
@@ -1265,7 +1293,9 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 				logf("[media] 取回 %d 份产物", len(arts))
 			}
 		}
-		fetchUnrequestedMedia(mc, result, cookieStr, sapisid, xsrfToken, proxyURL, authUser)
+		if !fabricatedCut {
+			fetchUnrequestedMedia(mc, result, cookieStr, sapisid, xsrfToken, proxyURL, authUser)
+		}
 		// #19 自动删会话：出完结果把 gemini.google.com 上留下的这条会话删掉，避免
 		// 用户账号里堆一堆。只登录态能删（要 XSRF），异步 best-effort，不影响响应。
 		//
@@ -1416,6 +1446,9 @@ func doGeminiRequestCtx(ctx context.Context, endpoint, body string, headers map[
 		defer resp.Body.Close()
 		raw, ttfb, err := readWithCtx(resp.Body)
 		if err != nil {
+			if errors.Is(err, errFabricatedTurn) {
+				return resp.StatusCode, raw, ttfb, resp.Header.Values("Set-Cookie"), err
+			}
 			return resp.StatusCode, nil, ttfb, resp.Header.Values("Set-Cookie"), err
 		}
 		return resp.StatusCode, raw, ttfb, resp.Header.Values("Set-Cookie"), nil
@@ -1438,6 +1471,9 @@ func doGeminiRequestCtx(ctx context.Context, endpoint, body string, headers map[
 	defer resp.Body.Close()
 	raw, ttfb, err := readWithCtx(resp.Body)
 	if err != nil {
+		if errors.Is(err, errFabricatedTurn) {
+			return resp.StatusCode, raw, ttfb, resp.Header.Values("Set-Cookie"), err
+		}
 		return resp.StatusCode, nil, ttfb, resp.Header.Values("Set-Cookie"), err
 	}
 	return resp.StatusCode, raw, ttfb, resp.Header.Values("Set-Cookie"), nil
@@ -1677,6 +1713,10 @@ var errUpstreamTimeout = errors.New("upstream timeout")
 // 故意不让 isUpstreamTimeout 认它：空闲是瞬时抖动（跟空响应 1155 同类，重发通常就好），
 // 要无条件重试，而不是被 retry_on_timeout=关 一起挡掉（那是给"等满总超时多半还超时"用的）。
 var errIdleTimeout = errors.New("upstream idle timeout (no chunk within stream_idle_timeout_sec)")
+
+// errFabricatedTurn 标记模型在合法 tool_call 围栏后开始伪造 [Tool result...] / 后续轮次，
+// 由 lineCB 主动中断上游读取，避免白等几十秒并防止幻觉流向客户端。
+var errFabricatedTurn = errors.New("upstream model fabricated post-tool-call turn")
 
 // isUpstreamTimeout 判断这次失败是不是上游超时（等满 request_timeout_sec 没收完）。
 // 两种 http 客户端（stdlib、tls-client 的 fhttp）超时都返回 Timeout()=true 的错误，
