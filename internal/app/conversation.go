@@ -895,8 +895,8 @@ func convXSRF(conv *convState, proxyURL string) (string, error) {
 		return tok, nil
 	}
 	if acct := accountByID(conv.accountID); acct != nil {
-		if _, _, rerr := rotateAccount(*acct); rerr == nil {
-			if fresh := accountByID(conv.accountID); fresh != nil {
+		if _, rnames, rerr := rotateAccount(*acct); rerr == nil {
+			if fresh := accountByID(conv.accountID); fresh != nil && (len(rnames) > 0 || fresh.Cookie != conv.cookie) {
 				if tok2, err2 := getXSRF(fresh.Cookie, fresh.AuthUser, proxyURL); err2 == nil {
 					logf("[cookie] 账号 #%d 轮转后恢复可用", fresh.ID)
 					conv.cookie = fresh.Cookie
@@ -924,20 +924,15 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 			return &StreamResult{}, err
 		}
 	}
-	p, slotOK, slotErr := acquireSlot(conv.proxyID)
-	if !slotOK {
-		return &StreamResult{}, slotErr
-	}
-	defer releaseSlot(p.ID)
-	proxyURL := p.URL
-	pickedOK := p.ID > 0
+	// 先校验绑定登录账号状态，再占用出口 slot：避免死号/停用号被出口不匹配或无出口掩盖，
+	// 从而确保 callGeminiConv 能在同一请求内无缝切换健康账号。
 	if conv.archived {
-		if conv.proxyID != p.ID || conv.proxyURL != proxyURL {
-			return &StreamResult{AccountID: conv.accountID}, fmt.Errorf("网页分支的原出口不可用")
-		}
 		account := accountByID(conv.accountID)
-		if account == nil || account.Status != "enabled" || account.AuthUser != conv.authuser {
-			return &StreamResult{AccountID: conv.accountID}, fmt.Errorf("网页分支的原账号已停用、移除或变更")
+		if account == nil || account.Status != "enabled" || account.AuthUser != conv.authuser || account.Cookie == "" {
+			return &StreamResult{AccountID: conv.accountID}, &convAccountUnusableError{
+				AccountID: conv.accountID,
+				Err:       fmt.Errorf("%w (#%d)", errConvAccountDisabled, conv.accountID),
+			}
 		}
 		conv.cookie, conv.sapisid = account.Cookie, extractSAPISID(account.Cookie)
 	} else if conv.turn > 0 && conv.isLogin && conv.accountID > 0 {
@@ -952,6 +947,19 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 		}
 		conv.cookie = acct.Cookie
 		conv.sapisid = extractSAPISID(acct.Cookie)
+	}
+
+	p, slotOK, slotErr := acquireSlot(conv.proxyID)
+	if !slotOK {
+		return &StreamResult{}, slotErr
+	}
+	defer releaseSlot(p.ID)
+	proxyURL := p.URL
+	pickedOK := p.ID > 0
+	if conv.archived {
+		if conv.proxyID != p.ID || conv.proxyURL != proxyURL {
+			return &StreamResult{AccountID: conv.accountID}, fmt.Errorf("网页分支的原出口不可用")
+		}
 	}
 
 	// 首轮定出口；续接沿用会话原出口（acquireSlot 已优先，但拿不到原出口时只能换，
@@ -982,6 +990,15 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 	branched := conv.archived
 	if branched {
 		child, err := branchWebConversation(conv, xsrf, proxyURL)
+		if errors.Is(err, errBranchXSRF) && conv.isLogin && conv.cookie != "" {
+			invalidateXSRF(conv.cookie)
+			tok, xerr := convXSRF(conv, proxyURL)
+			if xerr != nil {
+				return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, xerr
+			}
+			xsrf = tok
+			child, err = branchWebConversation(conv, xsrf, proxyURL)
+		}
 		if err != nil {
 			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, err
 		}
@@ -1069,10 +1086,12 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 	}
 	body := buildBody(xsrf)
 
+	modelHeader := buildModelHeader(mc.HexID, mode, mc.thinkWire(), uuid.NewString())
+	sessionHeader := fmt.Sprintf(`["%s",1]`, reqUUID)
 	geminiHeaders := buildGeminiHeaders(conv.cookie, conv.sapisid, mc.HexID)
 	setAuthUserHeaders(geminiHeaders, conv.authuser)
-	geminiHeaders["x-goog-ext-525001261-jspb"] = buildModelHeader(mc.HexID, mode, mc.thinkWire(), uuid.NewString())
-	geminiHeaders["x-goog-ext-525005358-jspb"] = fmt.Sprintf(`["%s",1]`, reqUUID)
+	geminiHeaders["x-goog-ext-525001261-jspb"] = modelHeader
+	geminiHeaders["x-goog-ext-525005358-jspb"] = sessionHeader
 
 	reqid := time.Now().UnixNano() % 1000000
 	endpoint := fmt.Sprintf(
@@ -1123,6 +1142,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 	}
 	t0 := time.Now()
 	var lastErr error
+	xsrfRetried := false
 	for attempt := 0; attempt < attempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			lastErr = err
@@ -1144,6 +1164,31 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID,
 				UpstreamModel: mde.Reported, TotalMs: time.Since(t0).Milliseconds(),
 				Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, err
+		}
+		if err == nil && statusCode == 400 && isXSRFError(string(raw)) && conv.isLogin && conv.cookie != "" && !xsrfRetried &&
+			tracker.emitted == "" && rtracker.emitted == "" {
+			xsrfRetried = true
+			invalidateXSRF(conv.cookie)
+			tok, xerr := convXSRF(conv, proxyURL)
+			if xerr == nil {
+				xsrf = tok
+				body = buildBody(tok)
+				geminiHeaders = buildGeminiHeaders(conv.cookie, conv.sapisid, mc.HexID)
+				setAuthUserHeaders(geminiHeaders, conv.authuser)
+				geminiHeaders["x-goog-ext-525001261-jspb"] = modelHeader
+				geminiHeaders["x-goog-ext-525005358-jspb"] = sessionHeader
+				attempt--
+				continue
+			}
+			// 仅在 attempt==0 且 400 XSRF 被拒（上游尚未消费本轮）时标记 preUpstream，
+			// 允许上层安全故障切换；若之前尝试已进上游则绝不可复活旧 head。
+			if branched {
+				maybeAutoDeleteConv(conv)
+			}
+			if attempt == 0 {
+				conv.preUpstream = true
+			}
+			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, xerr
 		}
 		if err != nil || statusCode != 200 || !hasContentFrame(string(raw)) {
 			if err == nil && statusCode == 200 {
@@ -1510,6 +1555,34 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 			var unusable *convAccountUnusableError
 			if fresh && errors.As(err, &unusable) && unusable.AccountID > 0 {
 				exclude[unusable.AccountID] = true
+				continue
+			}
+			// 续接轮次在进入上游前发现绑定账号已失效或被停用（尚未向客户端吐出任何字节）：
+			// 直接排除死号、在同一请求内无缝切到池中其它健康账号新建会话重发完整历史，避免给客户端抛 502。
+			if !fresh && sidecarBaseKey == "" && mc.PinAccountID == 0 && conv != nil && conv.preUpstream &&
+				(res == nil || (res.Emitted == "" && res.EmittedReasoning == "")) &&
+				(opt.ctx == nil || opt.ctx.Err() == nil) &&
+				errors.As(err, &unusable) &&
+				(xsrfErrBlamesCookie(unusable.Err) || errors.Is(err, errConvAccountDisabled)) {
+				if unusable.AccountID > 0 {
+					exclude[unusable.AccountID] = true
+				}
+				fullPending, perr := collectImages(messages, "")
+				if perr != nil {
+					releaseFlight()
+					return "", nil, nil, &attachmentInputError{perr}
+				}
+				logf("[conv] 续接账号 #%d 不可用（%v），自动切换健康账号新建会话重发历史", unusable.AccountID, unusable.Err)
+				releaseFlight()
+				releaseFlight = func() {}
+				flight = nil
+				pending = fullPending
+				prompt, _ = messagesToPrompt(messages, tools, toolChoice)
+				latest = latestContextForFile(messages, rtCfg().MaxPromptBytes)
+				fresh = true
+				prefixLen = 0
+				parent = convState{}
+				conv = nil
 				continue
 			}
 			if !retryOnAnotherAccount(res, err, mc, exclude) || !fresh {

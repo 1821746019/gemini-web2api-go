@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
+	"time"
 )
 
 // 连续鉴权失败要自动停用，否则死号会一直排在挑号队列里，
@@ -107,6 +109,11 @@ func TestXSRFErrBlamesCookie(t *testing.T) {
 		{"401", newAppPageStatusError(401, ""), true},
 		{"403", newAppPageStatusError(403, ""), true},
 		{"302 跳登录", newAppPageStatusError(302, "https://accounts.google.com/ServiceLogin?continue=x"), true},
+		{"authuser=1 302 踢回 /app", appPageError(302, "https://gemini.google.com/app", "SID=a; OSID=b", 1), true},
+		{"authuser=1 302 踢回 /app/", appPageError(302, "https://gemini.google.com/app/", "SID=a; OSID=b", 1), true},
+		{"authuser=1 302 踢回 /u/0", appPageError(302, "https://gemini.google.com/u/0", "SID=a; OSID=b", 1), true},
+		{"authuser=2 302 相对路径踢回 /app", appPageError(302, "/app", "SID=a; OSID=b", 2), true},
+		{"authuser=0 302 到 /app 不算 cookie 错", appPageError(302, "https://gemini.google.com/app", "SID=a; OSID=b", 0), false},
 		{"302 跳 sorry", newAppPageStatusError(302, "https://www.google.com/sorry/index?continue=x&q=y"), false},
 		{"302 无 Location", newAppPageStatusError(302, ""), false},
 		{"429", newAppPageStatusError(429, ""), false},
@@ -144,29 +151,69 @@ func TestExplainCookieFailureSorry(t *testing.T) {
 	if got != "cookie 无效：被重定向到登录页" {
 		t.Errorf("login 302: got %q", got)
 	}
+	got = explainCookieFailure(appPageError(302, "https://gemini.google.com/app", "SID=a; OSID=b", 1))
+	if !strings.Contains(got, "authuser=1") || !strings.Contains(got, "/u/1/app") {
+		t.Errorf("authuser fallback 302: got %q", got)
+	}
 }
 
 // 跳登录页且 cookie 里没 OSID 要点名缺 OSID；有 OSID、或跳的是 /sorry，都不能误报。
 func TestAppPageErrorMissingOSID(t *testing.T) {
 	login := "https://accounts.google.com/ServiceLogin?passive=1209600&osid=1"
-	e := appPageError(302, login, "SID=a; SAPISID=b")
+	e := appPageError(302, login, "SID=a; SAPISID=b", 0)
 	if !e.MissingOSID || !xsrfErrBlamesCookie(e) {
 		t.Fatalf("缺 OSID 跳登录：MissingOSID=%v blames=%v", e.MissingOSID, xsrfErrBlamesCookie(e))
 	}
 	if got := explainCookieFailure(e); got != "cookie 缺 OSID：gemini.google.com 现在要求这一项，请在 gemini.google.com 页面重新导出" {
 		t.Errorf("explain: got %q", got)
 	}
-	if e := appPageError(302, login, "SID=a; OSID=c; SAPISID=b"); e.MissingOSID {
+	if e := appPageError(302, login, "SID=a; OSID=c; SAPISID=b", 0); e.MissingOSID {
 		t.Error("带 OSID 的不该报缺 OSID")
 	}
-	if e := appPageError(302, login, "SID=a; __Secure-OSID=c"); !e.MissingOSID {
+	if e := appPageError(302, login, "SID=a; __Secure-OSID=c", 0); !e.MissingOSID {
 		t.Error("__Secure-OSID 不能当成 OSID")
 	}
-	if e := appPageError(302, "https://www.google.com/sorry/index", "SID=a"); e.MissingOSID {
+	if e := appPageError(302, "https://www.google.com/sorry/index", "SID=a", 0); e.MissingOSID {
 		t.Error("跳 /sorry 是出口问题，不该报缺 OSID")
 	}
-	if e := appPageError(302, login, ""); e.MissingOSID {
+	if e := appPageError(302, login, "", 0); e.MissingOSID {
 		t.Error("匿名没有 cookie，不该报缺 OSID")
+	}
+}
+
+func TestXSRFKeyStableAcrossSIDCCRefresh(t *testing.T) {
+	c1 := "SAPISID=sap1; __Secure-1PSID=psid1; SIDCC=old_sidcc; __Secure-1PSIDCC=old_1p"
+	c2 := "SAPISID=sap1; __Secure-1PSID=psid1; SIDCC=new_sidcc; __Secure-1PSIDCC=new_1p"
+	other := "SAPISID=sap2; __Secure-1PSID=psid2; SIDCC=new_sidcc"
+	if xsrfKey(c1, 1) != xsrfKey(c2, 1) {
+		t.Fatalf("SIDCC refresh must not bust xsrfKey: %q vs %q", xsrfKey(c1, 1), xsrfKey(c2, 1))
+	}
+	if xsrfKey(c1, 0) == xsrfKey(c1, 1) {
+		t.Fatal("different authuser must keep distinct xsrfKey")
+	}
+	if xsrfKey(c1, 1) == xsrfKey(other, 1) {
+		t.Fatal("different account identity must keep distinct xsrfKey")
+	}
+
+	// accountSync "unchanged" must not bust cached XSRF for this account.
+	res1, err := accountSync("sync-unchanged", 1, c1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = accountDelete(res1.ID); invalidateXSRF(c1) })
+	k := xsrfKey(c1, 1)
+	xsrfMu.Lock()
+	xsrfCache[k] = xsrfEntry{token: "keep-me", fetched: time.Now()}
+	xsrfMu.Unlock()
+	res2, err := accountSync("sync-unchanged", 1, c1)
+	if err != nil || res2.Action != "unchanged" {
+		t.Fatalf("expected unchanged sync, got %+v err=%v", res2, err)
+	}
+	xsrfMu.Lock()
+	gotTok := xsrfCache[k].token
+	xsrfMu.Unlock()
+	if gotTok != "keep-me" {
+		t.Fatalf("unchanged accountSync busted xsrfCache, got %q", gotTok)
 	}
 }
 

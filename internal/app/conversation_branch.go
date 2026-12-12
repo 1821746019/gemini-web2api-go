@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -10,6 +11,8 @@ import (
 )
 
 const branchConversationRPC = "KDNZr"
+
+var errBranchXSRF = errors.New("branch xsrf rejected")
 
 var webConversationID = regexp.MustCompile(`^c_[a-zA-Z0-9_-]+$`)
 
@@ -31,6 +34,9 @@ func branchWebConversation(source *convState, xsrf, proxyURL string) (convState,
 	status, _, body, err := uploadPost(endpoint, headers, []byte(form.Encode()), proxyURL)
 	if err != nil {
 		return convState{}, fmt.Errorf("网页分支请求失败: %w", err)
+	}
+	if status == 400 && isXSRFError(string(body)) {
+		return convState{}, fmt.Errorf("%w: 网页分支返回 HTTP 400", errBranchXSRF)
 	}
 	if status != 200 {
 		return convState{}, fmt.Errorf("网页分支返回 HTTP %d", status)

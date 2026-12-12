@@ -78,3 +78,46 @@ func TestGetXSRFRefreshAhead(t *testing.T) {
 		t.Fatalf("失败后下一次命中应能再触发刷新，calls=%d", calls.Load())
 	}
 }
+
+func TestRefreshXSRFDoesNotClobberInvalidatedOrNewerEntry(t *testing.T) {
+	old := fetchAppTokensFn
+	t.Cleanup(func() { fetchAppTokensFn = old })
+	const ck = "SAPISID=gen-guard; __Secure-1PSID=gen-psid"
+	key := xsrfKey(ck, 0)
+	t.Cleanup(func() { invalidateXSRF(ck) })
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	fetchAppTokensFn = func(string, int, string) (xsrfEntry, error) {
+		close(started)
+		<-release
+		return xsrfEntry{token: "stale-bg-token", fetched: time.Now()}, nil
+	}
+
+	xsrfMu.Lock()
+	xsrfNextGen++
+	xsrfCache[key] = xsrfEntry{token: "old-token", fetched: time.Now().Add(-16 * time.Minute), gen: xsrfNextGen}
+	xsrfMu.Unlock()
+
+	if tok, _ := getXSRF(ck, 0, ""); tok != "old-token" {
+		t.Fatalf("want old-token, got %q", tok)
+	}
+	<-started
+
+	// Foreground invalidates and replaces entry while background refresh is in flight.
+	invalidateXSRF(ck)
+	xsrfMu.Lock()
+	xsrfNextGen++
+	xsrfCache[key] = xsrfEntry{token: "fg-fresh-token", fetched: time.Now(), gen: xsrfNextGen}
+	xsrfMu.Unlock()
+
+	close(release)
+	time.Sleep(30 * time.Millisecond)
+
+	xsrfMu.Lock()
+	got := xsrfCache[key].token
+	xsrfMu.Unlock()
+	if got != "fg-fresh-token" {
+		t.Fatalf("stale background refresh clobbered foreground entry: got %q", got)
+	}
+}

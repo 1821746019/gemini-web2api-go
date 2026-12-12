@@ -238,12 +238,10 @@ func TestRotateAccountSerializesConcurrent1PSIDTSAndPreservesNewestCookie(t *tes
 	}
 	t.Cleanup(func() {
 		_ = accountDelete(id)
-		psidtsMu.Lock()
-		delete(psidtsLastAt, id)
-		psidtsMu.Unlock()
+		resetAccountRotateCooldown(id)
 	})
 
-	var psidtsPosts atomic.Int32
+	var psidtsPosts, pageGets, sidccPosts atomic.Int32
 	proxy := withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
 		hdr := make(http.Header)
 		var body string
@@ -255,10 +253,12 @@ func TestRotateAccountSerializesConcurrent1PSIDTSAndPreservesNewestCookie(t *tes
 				time.Sleep(15 * time.Millisecond)
 				hdr.Add("Set-Cookie", fmt.Sprintf("__Secure-1PSIDTS=ts_%d; Domain=.google.com; Secure", n))
 			} else {
+				sidccPosts.Add(1)
 				hdr.Add("Set-Cookie", "SIDCC=sidcc_fresh; Domain=.google.com; Secure")
 			}
 			body = ")]}'\n[]"
 		case r.Method == "GET" && strings.Contains(r.URL.Path, "/RotateCookiesPage"):
+			pageGets.Add(1)
 			body = `init('123456', 658.0, 0.0, 0.0, 600.0)`
 		default:
 			return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL.String())
@@ -282,10 +282,131 @@ func TestRotateAccountSerializesConcurrent1PSIDTSAndPreservesNewestCookie(t *tes
 	if got := psidtsPosts.Load(); got != 1 {
 		t.Fatalf("concurrent rotateAccount fired %d 1PSIDTS POSTs, want 1", got)
 	}
-	updated := accountByID(id)
-	if updated == nil || !strings.Contains(updated.Cookie, "__Secure-1PSIDTS=ts_1") {
-		t.Fatalf("newest 1PSIDTS was lost or clobbered: %+v", updated)
+	if got := pageGets.Load(); got != 1 {
+		t.Fatalf("concurrent rotateAccount fired %d RotateCookiesPage GETs, want 1", got)
 	}
+	if got := sidccPosts.Load(); got != 1 {
+		t.Fatalf("concurrent rotateAccount fired %d SIDCC POSTs, want 1", got)
+	}
+	updated := accountByID(id)
+	if updated == nil || !strings.Contains(updated.Cookie, "__Secure-1PSIDTS=ts_1") || !strings.Contains(updated.Cookie, "SIDCC=sidcc_fresh") {
+		t.Fatalf("newest rotated cookies were lost or clobbered: %+v", updated)
+	}
+}
+
+func TestRotateAccountSkipsRedundantSIDCCAndShortCircuits401(t *testing.T) {
+	t.Run("skip SIDCC POST when 1PSIDTS already refreshed 1PSIDCC", func(t *testing.T) {
+		const initial = "SAPISID=sap_s; __Secure-1PSID=psid_s; __Secure-1PSIDTS=oldts; __Secure-1PSIDCC=oldcc"
+		id, err := accountAdd("skip-sidcc", initial, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = accountDelete(id) })
+
+		var pageGets, rotatePosts atomic.Int32
+		withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+			hdr := make(http.Header)
+			switch {
+			case r.Method == "POST" && strings.Contains(r.URL.Path, "/RotateCookies"):
+				rotatePosts.Add(1)
+				hdr.Add("Set-Cookie", "__Secure-1PSIDTS=newts; Domain=.google.com; Secure")
+				hdr.Add("Set-Cookie", "__Secure-1PSIDCC=newcc; Domain=.google.com; Secure")
+				return &http.Response{StatusCode: 200, Header: hdr, Body: io.NopCloser(strings.NewReader(")]}'\n[]")), Request: r}, nil
+			case r.Method == "GET" && strings.Contains(r.URL.Path, "/RotateCookiesPage"):
+				pageGets.Add(1)
+				return &http.Response{StatusCode: 200, Header: hdr, Body: io.NopCloser(strings.NewReader(`init('123456', 658.0, 0.0, 0.0, 600.0)`)), Request: r}, nil
+			default:
+				return nil, fmt.Errorf("unexpected %s %s", r.Method, r.URL.String())
+			}
+		})
+		bindAccountProxy(id, 99901202)
+
+		_, names, err := rotateAccount(*accountByID(id))
+		if err != nil {
+			t.Fatalf("rotateAccount failed: %v", err)
+		}
+		// Concurrent/immediate second call within 60s must also skip rotateSIDCC (no double-tap 429).
+		if _, _, err2 := rotateAccount(*accountByID(id)); err2 != nil {
+			t.Fatalf("immediate follow-up rotateAccount failed: %v", err2)
+		}
+		if rotatePosts.Load() != 1 || pageGets.Load() != 0 {
+			t.Fatalf("expected 1 POST and 0 RotateCookiesPage GETs (no double-tap 429), got posts=%d gets=%d", rotatePosts.Load(), pageGets.Load())
+		}
+		if !hasSIDCCCookieName(names) {
+			t.Fatalf("expected 1PSIDCC in refreshed names, got %v", names)
+		}
+	})
+
+	t.Run("429 on 1PSIDTS skips SIDCC instead of double-tapping rate-limited endpoint", func(t *testing.T) {
+		const initial = "SAPISID=sap_429; __Secure-1PSID=psid_429; __Secure-1PSIDTS=ts429"
+		id, err := accountAdd("rl-429", initial, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = accountDelete(id) })
+
+		var pageGets, rotatePosts atomic.Int32
+		withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.Method == "POST" && strings.Contains(r.URL.Path, "/RotateCookies"):
+				rotatePosts.Add(1)
+				return &http.Response{StatusCode: 429, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(")]}'\n[[\"identity.hfcr\",600]]")), Request: r}, nil
+			case r.Method == "GET" && strings.Contains(r.URL.Path, "/RotateCookiesPage"):
+				pageGets.Add(1)
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`init('123456', 658.0, 0.0, 0.0, 600.0)`)), Request: r}, nil
+			default:
+				return nil, fmt.Errorf("unexpected %s %s", r.Method, r.URL.String())
+			}
+		})
+		bindAccountProxy(id, 99901202)
+
+		if _, _, err := rotateAccount(*accountByID(id)); err == nil {
+			t.Fatal("expected 429 error from rotateAccount")
+		}
+		if _, _, err := rotateAccount(*accountByID(id)); err == nil {
+			t.Fatal("expected cooldown rate-limit error on immediate retry")
+		}
+		if rotatePosts.Load() != 1 || pageGets.Load() != 0 {
+			t.Fatalf("429 on 1PSIDTS must not fall through to rotateSIDCC, got posts=%d gets=%d", rotatePosts.Load(), pageGets.Load())
+		}
+	})
+
+	t.Run("401 on 1PSIDTS skips SIDCC and cooldown error does not trigger rotateErrIsAuth", func(t *testing.T) {
+		const initial = "SAPISID=sap_401; __Secure-1PSID=psid_401; __Secure-1PSIDTS=deadts"
+		id, err := accountAdd("auth-401", initial, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = accountDelete(id) })
+
+		var pageGets, rotatePosts atomic.Int32
+		withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.Method == "POST" && strings.Contains(r.URL.Path, "/RotateCookies"):
+				rotatePosts.Add(1)
+				return &http.Response{StatusCode: 401, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(")]}'\n[[\"identity.hfcr\",600]]")), Request: r}, nil
+			case r.Method == "GET" && strings.Contains(r.URL.Path, "/RotateCookiesPage"):
+				pageGets.Add(1)
+				return &http.Response{StatusCode: 401, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+			default:
+				return nil, fmt.Errorf("unexpected %s %s", r.Method, r.URL.String())
+			}
+		})
+		bindAccountProxy(id, 99901202)
+
+		acct := *accountByID(id)
+		_, _, err1 := rotateAccount(acct)
+		if !rotateErrIsAuth(err1) {
+			t.Fatalf("first rotate should return auth error, got %v", err1)
+		}
+		_, _, err2 := rotateAccount(acct)
+		if !errors.Is(err2, errRotate1PSIDTSAuthCooldown) || rotateErrIsAuth(err2) {
+			t.Fatalf("cooldown retry must return non-auth sentinel so rotateAllAccounts won't hammer /app, got %v", err2)
+		}
+		if rotatePosts.Load() != 1 || pageGets.Load() != 0 {
+			t.Fatalf("401 must not hammer RotateCookiesPage or double-POST, got posts=%d gets=%d", rotatePosts.Load(), pageGets.Load())
+		}
+	})
 }
 
 func TestRotateStatePersistsAcrossRestartAndSkipsRecentAccounts(t *testing.T) {

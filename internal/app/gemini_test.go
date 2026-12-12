@@ -1,11 +1,17 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // 确认每个模型名解析出的 hex id 和 header 值正确。
@@ -741,4 +747,177 @@ func TestDeltaTrackerRetroactiveRewriteRealigns(t *testing.T) {
 			t.Fatalf("shrink-then-short-append mismatch:\ngot:  %q\nwant: %q", out.String(), want)
 		}
 	})
+}
+
+func TestStreamGenerateOnceXSRF400SelfHealUpdatesDownstreamToken(t *testing.T) {
+	resetConversationTestState(t)
+	id := addTestAccount(t, "single-xsrf-selfheal")
+	acct := accountByID(id)
+	bindAccountProxy(id, 99901202)
+	key := xsrfKey(acct.Cookie, 0)
+	xsrfMu.Lock()
+	xsrfCache[key] = xsrfEntry{token: "stale-xsrf", fetched: time.Now()}
+	xsrfMu.Unlock()
+	t.Cleanup(func() { invalidateXSRF(acct.Cookie) })
+
+	oldFetch := fetchAppTokensFn
+	t.Cleanup(func() { fetchAppTokensFn = oldFetch })
+	fetchAppTokensFn = func(string, int, string) (xsrfEntry, error) {
+		return xsrfEntry{token: "fresh-xsrf", fetched: time.Now()}, nil
+	}
+
+	delAT := make(chan string, 1)
+	var reqATs []string
+	var reqMu sync.Mutex
+	withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(r.Body)
+		vals, _ := url.ParseQuery(string(raw))
+		switch {
+		case strings.Contains(r.URL.Path, "StreamGenerate"):
+			at := vals.Get("at")
+			reqMu.Lock()
+			reqATs = append(reqATs, at)
+			reqMu.Unlock()
+			if at == "stale-xsrf" {
+				return &http.Response{
+					StatusCode: 400,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`[["er",null,null,null,null,400,null,null,null,[{"48448350":["xsrf","fresh-xsrf"]}]]]`)),
+					Request:    r,
+				}, nil
+			}
+			body := conversationTestRawWithIDs(t, "single-turn-ok", "c_selfheal", "r_1", "rc_1")
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+		case strings.Contains(r.URL.Path, "batchexecute") && r.URL.Query().Get("rpcids") == "GzXR5e":
+			select {
+			case delAT <- vals.Get("at"):
+			default:
+			}
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(")]}'\n[]")), Request: r}, nil
+		default:
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(")]}'\n[]")), Request: r}, nil
+		}
+	})
+
+	rtMu.Lock()
+	prevRT := rtVal
+	rtVal.RetryAttempts = 1
+	rtVal.RetryDelaySec = 0
+	rtVal.AnonFirst = false
+	rtVal.WebChannel = false
+	rtVal.TemporaryChat = false
+	rtVal.AutoDeleteConversation = true
+	rtMu.Unlock()
+	t.Cleanup(func() {
+		rtMu.Lock()
+		rtVal = prevRT
+		rtMu.Unlock()
+	})
+
+	res, err := streamGenerateOnceCtx(context.Background(), "hello", "hello", Models["gemini-3.5-flash-lite"], nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("expected single-turn XSRF 400 self-heal to succeed, got %v", err)
+	}
+	if extractResponseText(res.Raw) != "single-turn-ok" {
+		t.Fatalf("unexpected response text: %q", extractResponseText(res.Raw))
+	}
+	reqMu.Lock()
+	gotATs := append([]string(nil), reqATs...)
+	reqMu.Unlock()
+	if len(gotATs) != 2 || gotATs[0] != "stale-xsrf" || gotATs[1] != "fresh-xsrf" {
+		t.Fatalf("expected stale->fresh StreamGenerate at sequence, got %v", gotATs)
+	}
+	select {
+	case gotDelAT := <-delAT:
+		if gotDelAT != "fresh-xsrf" {
+			t.Fatalf("deleteConversation used %q, want fresh-xsrf", gotDelAT)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async deleteConversation RPC")
+	}
+}
+
+func TestStreamGenerateOnceXSRF400RefreshFailureStopsRetriesAndMarksDeadCookie(t *testing.T) {
+	resetConversationTestState(t)
+	const initial = "SAPISID=sap_dead; __Secure-1PSID=psid_dead; __Secure-1PSIDTS=oldts; SIDCC=olds"
+	id, err := accountAdd("single-xsrf-dead", initial, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = accountDelete(id)
+		invalidateXSRF(initial)
+		resetAccountRotateCooldown(id)
+	})
+	bindAccountProxy(id, 99901202)
+	key := xsrfKey(initial, 0)
+	xsrfMu.Lock()
+	xsrfCache[key] = xsrfEntry{token: "stale-xsrf", fetched: time.Now()}
+	xsrfMu.Unlock()
+
+	oldFetch := fetchAppTokensFn
+	t.Cleanup(func() { fetchAppTokensFn = oldFetch })
+	fetchAppTokensFn = func(string, int, string) (xsrfEntry, error) {
+		return xsrfEntry{}, &appPageStatusError{Status: 302, AuthUser: 1, Location: "gemini.google.com/app"}
+	}
+
+	var streamCalls, rotateCalls atomic.Int32
+	withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+		switch {
+		case strings.Contains(r.URL.Path, "StreamGenerate"):
+			streamCalls.Add(1)
+			return &http.Response{
+				StatusCode: 400,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`[["er",null,null,null,null,400,null,null,null,[{"48448350":["xsrf","expired"]}]]]`)),
+				Request:    r,
+			}, nil
+		case r.Method == "POST" && strings.Contains(r.URL.Path, "/RotateCookies"):
+			rotateCalls.Add(1)
+			return &http.Response{
+				StatusCode: 401,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(")]}'\n[\"identity.hfcr\",600]")),
+				Request:    r,
+			}, nil
+		default:
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(")]}'\n[]")), Request: r}, nil
+		}
+	})
+
+	rtMu.Lock()
+	prevRT := rtVal
+	rtVal.RetryAttempts = 3
+	rtVal.RetryDelaySec = 0
+	rtVal.AnonFirst = false
+	rtVal.WebChannel = false
+	rtMu.Unlock()
+	t.Cleanup(func() {
+		rtMu.Lock()
+		rtVal = prevRT
+		rtMu.Unlock()
+	})
+
+	_, err = streamGenerateOnceCtx(context.Background(), "hello", "hello", Models["gemini-3.5-flash-lite"], nil, nil, nil, nil)
+	if err == nil {
+		t.Fatal("expected error when XSRF refresh fails on dead cookie")
+	}
+	if got := streamCalls.Load(); got != 1 {
+		t.Fatalf("StreamGenerate called %d times, want 1 (must not resend known-stale XSRF)", got)
+	}
+	if got := rotateCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 rotateAccount rescue attempt, got %d", got)
+	}
+	updated := accountByID(id)
+	if updated == nil || updated.FailCount != 1 {
+		t.Fatalf("expected dead cookie FailCount=1, got %+v", updated)
+	}
+	proxyMu.RLock()
+	for _, p := range proxyCache {
+		if p.ID == 99901202 && p.FailCount != 0 {
+			proxyMu.RUnlock()
+			t.Fatalf("healthy proxy should not be penalized for dead cookie XSRF failure, got FailCount=%d", p.FailCount)
+		}
+	}
+	proxyMu.RUnlock()
 }

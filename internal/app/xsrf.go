@@ -25,8 +25,9 @@ import (
 // 绑定，所以按 cookie 分别缓存。实测同一 token 可以复用，过期后服务端还是回 xsrf
 // 错误，调用方拿到这个错要 invalidate 再取一次。
 var (
-	xsrfMu    sync.Mutex
-	xsrfCache = map[string]xsrfEntry{}
+	xsrfMu      sync.Mutex
+	xsrfCache   = map[string]xsrfEntry{}
+	xsrfNextGen uint64
 )
 
 var errMissingXSRFToken = errors.New("no SNlM0e in page (cookie expired or not signed in)")
@@ -36,6 +37,7 @@ type xsrfEntry struct {
 	pushID  string // 上传文件用的 Push-ID 头
 	pctx    string // 上传文件用的 X-Client-Pctx 头
 	fetched time.Time
+	gen     uint64 // 代际号：防止并发后台 refreshXSRF 覆盖已失效或刚刷新的条目
 	// refreshing：后台提前刷新已经在跑，别再起第二个。
 	refreshing bool
 }
@@ -60,8 +62,14 @@ var pushIDRe = regexp.MustCompile(`"qKIAYe":"([^"]{4,400})"`)
 
 var pctxRe = regexp.MustCompile(`"Ylro7b":"([^"]{4,400})"`)
 
-// cookieKey 用 cookie 的短摘要当缓存键，避免把整串凭证塞进 map key。
+// cookieKey 用稳定的账号会话身份（SAPISID|__Secure-1PSID）当缓存键，
+// 避免每次 StreamGenerate 响应刷新 SIDCC 就把 XSRF / tier 缓存全部打穿并泄漏 map 条目；
+// 匿名或缺少两项主键时回退到整串 cookie 摘要。
 func cookieKey(cookie string) string {
+	if id := cookieIdentity(cookie); id != "|" {
+		sum := sha1.Sum([]byte(id))
+		return hex.EncodeToString(sum[:8])
+	}
 	sum := sha1.Sum([]byte(cookie))
 	return hex.EncodeToString(sum[:8])
 }
@@ -111,7 +119,7 @@ func getXSRF(cookie string, authuser int, proxyURL string) (string, error) {
 		if time.Since(e.fetched) >= xsrfRefreshAhead && !e.refreshing {
 			e.refreshing = true
 			xsrfCache[key] = e
-			go refreshXSRF(key, cookie, authuser, proxyURL)
+			go refreshXSRF(key, e.gen, cookie, authuser, proxyURL)
 		}
 		xsrfMu.Unlock()
 		return e.token, nil
@@ -123,25 +131,31 @@ func getXSRF(cookie string, authuser int, proxyURL string) (string, error) {
 		return "", err
 	}
 	xsrfMu.Lock()
+	xsrfNextGen++
+	e.gen = xsrfNextGen
 	xsrfCache[key] = e
 	xsrfMu.Unlock()
 	return e.token, nil
 }
 
-// refreshXSRF 是 getXSRF 的后台提前刷新。失败只清掉 refreshing 标记：旧 token 还在 TTL 内
-// 照常用，到期后由下一个请求同步重抓，跟原来一样报错。
-func refreshXSRF(key, cookie string, authuser int, proxyURL string) {
+// refreshXSRF 是 getXSRF 的后台提前刷新。只有缓存里仍是触发刷新时的同一代际条目时才写回，
+// 避免并发 invalidateXSRF / 400 自愈 / rotateAccount 后被滞后的后台响应覆盖或复活。
+func refreshXSRF(key string, expectedGen uint64, cookie string, authuser int, proxyURL string) {
 	fresh, err := fetchAppTokensFn(cookie, authuser, proxyURL)
 	xsrfMu.Lock()
 	defer xsrfMu.Unlock()
+	cur, ok := xsrfCache[key]
+	if !ok || cur.gen != expectedGen {
+		return
+	}
 	if err != nil {
-		if cur, ok := xsrfCache[key]; ok {
-			cur.refreshing = false
-			xsrfCache[key] = cur
-		}
+		cur.refreshing = false
+		xsrfCache[key] = cur
 		logf("[xsrf] 后台提前刷新失败，旧 token 继续用到过期: %v", err)
 		return
 	}
+	xsrfNextGen++
+	fresh.gen = xsrfNextGen
 	xsrfCache[key] = fresh
 }
 
@@ -167,6 +181,8 @@ func getUploadTokens(cookie string, authuser int, proxyURL string) (pushID, pctx
 	// 没有 SNlM0e 的条目不进缓存，否则 getXSRF 会拿到空 token 当成功。
 	if e.token != "" {
 		xsrfMu.Lock()
+		xsrfNextGen++
+		e.gen = xsrfNextGen
 		xsrfCache[key] = e
 		xsrfMu.Unlock()
 	}
@@ -215,7 +231,7 @@ func fetchAppPage(cookie string, authuser int, proxyURL string) ([]byte, error) 
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != 200 {
-			return nil, appPageError(resp.StatusCode, resp.Header.Get("Location"), cookie)
+			return nil, appPageError(resp.StatusCode, resp.Header.Get("Location"), cookie, authuser)
 		}
 		body, err = io.ReadAll(resp.Body)
 		if err != nil {
@@ -236,7 +252,7 @@ func fetchAppPage(cookie string, authuser int, proxyURL string) ([]byte, error) 
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != 200 {
-			return nil, appPageError(resp.StatusCode, resp.Header.Get("Location"), cookie)
+			return nil, appPageError(resp.StatusCode, resp.Header.Get("Location"), cookie, authuser)
 		}
 		body, err = io.ReadAll(resp.Body)
 		if err != nil {
@@ -292,14 +308,16 @@ func isXSRFError(raw string) bool {
 type appPageStatusError struct {
 	Status   int
 	Location string // host+path，没有 Location 头时为空
+	AuthUser int    // 请求 /u/N/app 时的账号序号，0 表示默认号 /app
 	// MissingOSID：跳的是登录页，且 cookie 里没有 OSID。2026-11-21 实测去掉 OSID
 	// 就 302 到 ServiceLogin?osid=1，带上就 200，所以这种组合直接点名缺 OSID。
 	MissingOSID bool
 }
 
-// appPageError 在 newAppPageStatusError 之上补 MissingOSID 判断（要看 cookie）。
-func appPageError(status int, location, cookie string) *appPageStatusError {
+// appPageError 在 newAppPageStatusError 之上补 AuthUser 和 MissingOSID 判断（要看 cookie）。
+func appPageError(status int, location, cookie string, authuser int) *appPageStatusError {
 	e := newAppPageStatusError(status, location)
+	e.AuthUser = authuser
 	e.MissingOSID = cookie != "" && strings.HasPrefix(e.Location, "accounts.google.com") &&
 		!hasCookieName(cookie, "OSID")
 	return e

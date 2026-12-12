@@ -197,6 +197,9 @@ func accountByID(id int64) *CookieAccount {
 // accountDelete 删除一条。
 func accountDelete(id int64) error {
 	_, err := getDB().Exec(`DELETE FROM accounts WHERE id=?`, id)
+	if err == nil {
+		resetAccountRotateCooldown(id)
+	}
 	return err
 }
 
@@ -206,6 +209,9 @@ func accountSetStatus(id int64, status string) error {
 		return fmt.Errorf("非法状态 %q", status)
 	}
 	_, err := getDB().Exec(`UPDATE accounts SET status=? WHERE id=?`, status, id)
+	if err == nil && status == "enabled" {
+		resetAccountRotateCooldown(id)
+	}
 	return err
 }
 
@@ -676,6 +682,10 @@ func checkAccountCookie(a CookieAccount) CookieCheck {
 
 // explainCookieFailure 把底层错误翻成运维看得懂的结论。
 func explainCookieFailure(err error) string {
+	var se *appPageStatusError
+	if errors.As(err, &se) && isAuthUserFallbackRedirect(se) {
+		return fmt.Sprintf("cookie 已失效或 authuser=%d 账号不在当前登录态中（/u/%d/app 被重定向回 /app）", se.AuthUser, se.AuthUser)
+	}
 	msg := err.Error()
 	switch {
 	case strings.Contains(msg, "no SNlM0e"):
@@ -793,12 +803,27 @@ func updateAccountCookie(id int64, cookie string) {
 	_, _ = getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, cookie, id)
 }
 
+// isAuthUserFallbackRedirect 判断多号登录路径 /u/N/app（N>0）被 Google 302 踢回
+// 默认/匿名 /app 首页：这只会在 cookie 整体失效或序号 N 不存在时发生。
+func isAuthUserFallbackRedirect(se *appPageStatusError) bool {
+	if se == nil || se.AuthUser <= 0 || se.Status < 300 || se.Status >= 400 {
+		return false
+	}
+	loc := strings.TrimRight(strings.ToLower(se.Location), "/")
+	switch loc {
+	case "gemini.google.com/app", "gemini.google.com/u/0/app", "gemini.google.com/u/0", "/app", "/u/0/app", "/u/0":
+		return true
+	default:
+		return false
+	}
+}
+
 // xsrfErrBlamesCookie 判断取 XSRF（抓 /app）失败是不是 cookie 的错。
 //
 // 只有这几种算：页面打开了但没有 SNlM0e（被当匿名）、401/403、3xx 跳到
-// accounts.google.com（登录页）。网络层错误（EOF、超时、代理连不上）、跳
-// /sorry、429、5xx 都是出口或上游的问题，算进 fail_count 会让好号在断网或
-// 代理抖动时连续 3 次被自动停用。
+// accounts.google.com（登录页）、或 authuser>0 的 /u/N/app 被 3xx 踢回 /app。
+// 网络层错误（EOF、超时、代理连不上）、跳 /sorry、429、5xx 都是出口或上游的问题，
+// 算进 fail_count 会让好号在断网或代理抖动时连续 3 次被自动停用。
 func xsrfErrBlamesCookie(err error) bool {
 	if err == nil {
 		return false
@@ -814,7 +839,7 @@ func xsrfErrBlamesCookie(err error) bool {
 	case se.Status == 401 || se.Status == 403:
 		return true
 	case se.Status >= 300 && se.Status < 400:
-		return strings.HasPrefix(se.Location, "accounts.google.com")
+		return strings.HasPrefix(se.Location, "accounts.google.com") || isAuthUserFallbackRedirect(se)
 	}
 	return false
 }
@@ -897,6 +922,8 @@ func accountSync(label string, authuser int, cookie string) (accountSyncResult, 
 		c, status, hit.ID); err != nil {
 		return accountSyncResult{}, err
 	}
+	invalidateXSRF(hit.Cookie)
+	resetAccountRotateCooldown(hit.ID)
 	noteExtensionSync(hit.ID)
 	if reenable {
 		logf("[cookie] 账号 #%d 收到新 cookie，已从自动停用中恢复", hit.ID)

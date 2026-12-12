@@ -221,6 +221,11 @@
   .muted { color: var(--muted); }
   .truncate { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .hint, .desc { color: var(--muted); font-size: 12.5px; line-height: 1.6; }
+  .callout-warn {
+    background: var(--warn-bg); color: var(--warn);
+    border-radius: 10px; padding: 10px 13px; margin-bottom: 14px;
+    font-size: 12.5px; line-height: 1.6;
+  }
   /* 卡片抬头下面那句说明，统一走这个类，不再每处写一遍 inline style */
   .lede { color: var(--muted); font-size: 12.5px; line-height: 1.65; margin-bottom: 12px; }
   /* 只读的键值表：没有表头，左列窄且不换行 */
@@ -1406,6 +1411,8 @@ async function addCookieAcct() {
     wide: true,
     desc: '在已登录的 <code>https://gemini.google.com</code> 页面用 Cookie-Editor 之类的扩展 <b>Export → JSON</b>，整段粘到下面即可。',
     bodyHTML: `
+      <div class="callout-warn"><b>最佳实践：</b>用 <b>Firefox 隐私窗口</b>登录单个账号，导出后<b>直接关窗</b>（不要点退出登录）。请勿在日常浏览器继续使用同一会话，否则服务端轮转 Cookie 后约 20 分钟会被 Google 吊销。</div>
+
       <div class="field">
         <label>标签</label>
         <input data-name="label" type="text" placeholder="例如账号邮箱，可留空" />
@@ -2790,6 +2797,8 @@ const I18N_HTML_EN = {
     'Entries not sent to gemini.google.com (youtube.com, accounts.google.com, …) are dropped automatically. Also accepts a <code>{"SID": "...", ...}</code> object, Playwright storageState, DevTools "Copy as cURL" and a plain <code>k=v; k=v</code> string. Prefer exporting from Firefox (recent Chrome binds the session to the device and it will not renew).',
   '打一次真实请求看是否通。不消耗限流配额、不写入请求记录。 返回 302/429 就是出口进了黑名单，该换 IP。':
     'Send a real request to verify connectivity. Does not consume rate limits or write to request logs. Returning 302/429 means the egress IP was blacklisted and needs rotation.',
+  '<b>最佳实践：</b>用 <b>Firefox 隐私窗口</b>登录单个账号，导出后<b>直接关窗</b>（不要点退出登录）。请勿在日常浏览器继续使用同一会话，否则服务端轮转 Cookie 后约 20 分钟会被 Google 吊销。':
+    '<b>Best practice:</b> Sign in to a single account in a <b>Firefox Private Window</b>, export cookies, then <b>close the window directly</b> (do not sign out). Do not reuse the same session in your daily browser, or Google will revoke it ~20 min after server rotation.',
 };
 
 const I18N_PATTERNS = [
@@ -2912,7 +2921,7 @@ function translateTree(root, toEN) {
 
   // 1. Rich HTML blocks (paragraphs with <b>, <code>, <br>)
   if (toEN) {
-    const htmlScope = root.querySelectorAll ? root.querySelectorAll('.lede, details.note .body, .ck-extra, .hint, .modal-desc, .desc') : [];
+    const htmlScope = root.querySelectorAll ? root.querySelectorAll('.lede, details.note .body, .ck-extra, .hint, .callout-warn, .modal-desc, .desc') : [];
     htmlScope.forEach(el => {
       const k = norm(el.innerHTML);
       const en = I18N_HTML_EN[k];

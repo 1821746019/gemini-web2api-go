@@ -810,8 +810,8 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 		// 只试一次，且只在这一轮。
 		if !rotatedOnce[acct.ID] {
 			rotatedOnce[acct.ID] = true
-			if _, _, rerr := rotateAccount(*acct); rerr == nil {
-				if fresh := accountByID(acct.ID); fresh != nil {
+			if _, rnames, rerr := rotateAccount(*acct); rerr == nil {
+				if fresh := accountByID(acct.ID); fresh != nil && (len(rnames) > 0 || fresh.Cookie != acct.Cookie) {
 					if tok2, err2 := getXSRF(fresh.Cookie, fresh.AuthUser, proxyURL); err2 == nil {
 						logf("[cookie] 账号 #%d 轮转后恢复可用", acct.ID)
 						acct = fresh
@@ -1108,11 +1108,38 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 		if statusCode != 200 {
 			// token 过期时上游回 400 + xsrf。作废缓存重取一次再打，
 			// 这种自愈不算进重试预算，否则一次过期就吃掉全部重试。
-			if statusCode == 400 && isXSRFError(string(raw)) && cookieStr != "" && !xsrfRetried {
+			if statusCode == 400 && isXSRFError(string(raw)) && cookieStr != "" && !xsrfRetried &&
+				tracker.emitted == "" && rtracker.emitted == "" {
 				xsrfRetried = true
 				invalidateXSRF(cookieStr)
-				if tok, e := getXSRF(cookieStr, authUser, proxyURL); e == nil {
+				tok, xerr := getXSRF(cookieStr, authUser, proxyURL)
+				if xerr != nil && cookieID > 0 && !rotatedOnce[cookieID] {
+					rotatedOnce[cookieID] = true
+					if cur := accountByID(cookieID); cur != nil {
+						if _, rnames, rerr := rotateAccount(*cur); rerr == nil {
+							if fresh := accountByID(cookieID); fresh != nil && (len(rnames) > 0 || fresh.Cookie != cookieStr) {
+								if tok2, err2 := getXSRF(fresh.Cookie, fresh.AuthUser, proxyURL); err2 == nil {
+									cookieStr = fresh.Cookie
+									sapisid = extractSAPISID(fresh.Cookie)
+									authUser = fresh.AuthUser
+									tok, xerr = tok2, nil
+								} else {
+									xerr = err2
+								}
+							}
+						}
+					}
+				}
+				if xerr == nil {
+					xsrfToken = tok
 					body = buildBody(tok)
+					endpoint = fmt.Sprintf(
+						"%s/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl=%s&hl=en&_reqid=%d&rt=c",
+						geminiBase(authUser), currentBL(proxyURL), reqid,
+					)
+					wcReq.Cookie = cookieStr
+					wcReq.SAPISID = sapisid
+					wcReq.AuthUser = authUser
 					geminiHeaders = buildGeminiHeaders(cookieStr, sapisid, mc.HexID)
 					setAuthUserHeaders(geminiHeaders, authUser)
 					geminiHeaders["x-goog-ext-525001261-jspb"] = modelHeader
@@ -1120,6 +1147,16 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 					attempt--
 					continue
 				}
+				if xsrfErrBlamesCookie(xerr) {
+					markCookieByStatus(cookieID, 401, xerr.Error())
+				}
+				if mc.PinAccountID > 0 {
+					lastErr = &pinnedAccountError{ID: mc.PinAccountID, Err: xerr}
+				} else {
+					lastErr = fmt.Errorf("刷新 XSRF 失败: %w", xerr)
+				}
+				lastStatus = 0
+				break
 			}
 			lastErr = fmt.Errorf("upstream HTTP %d: %s", statusCode, truncate(string(raw), 200))
 			lastStatus = statusCode

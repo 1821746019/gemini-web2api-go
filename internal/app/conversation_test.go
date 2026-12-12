@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1135,6 +1136,330 @@ func TestStreamGenerateConvRefreshesAccountCookieOnResume(t *testing.T) {
 	}
 	if seenCookie != newCookie {
 		t.Fatalf("expected resumed turn to use rotated account cookie %q, got %q", newCookie, seenCookie)
+	}
+}
+
+func TestCallGeminiConvFailsOverDeadAuthUserAccountInSameRequest(t *testing.T) {
+	resetConversationTestState(t)
+	deadID := addTestAccount(t, "dead-u1")
+	_ = accountSetAuthUser(deadID, 1)
+	healthyID := addTestAccount(t, "healthy-u1")
+	_ = accountSetAuthUser(healthyID, 1)
+	rtMu.Lock()
+	rtVal.AnonFirst = false
+	rtMu.Unlock()
+
+	mc := Models["gemini-4-neon"]
+	var seenAccounts []int64
+	var seenTurns []int
+	var seenPrompts []string
+	stubConversationTestTurn(t, func(prompt string, _ ModelConfig, st *convState) (*StreamResult, error) {
+		seenAccounts = append(seenAccounts, st.accountID)
+		seenTurns = append(seenTurns, st.turn)
+		seenPrompts = append(seenPrompts, prompt)
+		switch len(seenAccounts) {
+		case 1:
+			// Turn 0 succeeds on deadID (picked first).
+			st.cid, st.rid, st.rcid = "c_dead_u1", "r_1", "rc_1"
+			st.turn = 1
+			return &StreamResult{AccountID: st.accountID, Raw: conversationTestRawWithIDs(t, "a1", "c_dead_u1", "r_1", "rc_1")}, nil
+		case 2:
+			// Turn 1 hits authuser=1 302 -> gemini.google.com/app before upstream.
+			st.preUpstream = true
+			return &StreamResult{AccountID: st.accountID}, &convAccountUnusableError{
+				AccountID: st.accountID,
+				Err:       appPageError(302, "https://gemini.google.com/app", st.cookie, 1),
+			}
+		case 3:
+			// Seamless same-request failover onto healthyID as a fresh turn=0 with full history!
+			if st.accountID == deadID {
+				t.Fatalf("failover must exclude dead account #%d", deadID)
+			}
+			if st.turn != 0 {
+				t.Fatalf("failover must cold-start at turn=0, got %d", st.turn)
+			}
+			st.cid, st.rid, st.rcid = "c_healthy", "r_2", "rc_2"
+			st.turn = 1
+			return &StreamResult{AccountID: st.accountID, Raw: conversationTestRawWithIDs(t, "a2_recovered", "c_healthy", "r_2", "rc_2")}, nil
+		default:
+			t.Fatalf("unexpected attempt %d", len(seenAccounts))
+			return nil, nil
+		}
+	})
+
+	h1 := []map[string]interface{}{{"role": "user", "content": "q1_history"}}
+	if _, _, _, err := callGeminiConv(h1, mc, nil, nil, nil, nil); err != nil {
+		t.Fatalf("turn 0 failed: %v", err)
+	}
+	h2 := []map[string]interface{}{
+		{"role": "user", "content": "q1_history"},
+		{"role": "assistant", "content": "a1"},
+		{"role": "user", "content": "q2_followup"},
+	}
+	text, _, res, err := callGeminiConv(h2, mc, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("continuation failover should succeed in same request without 502, got err: %v", err)
+	}
+	if text != "a2_recovered" || res == nil || res.AccountID != healthyID {
+		t.Fatalf("unexpected failover result: text=%q res=%+v", text, res)
+	}
+	if len(seenAccounts) != 3 || seenAccounts[0] != deadID || seenAccounts[1] != deadID || seenAccounts[2] != healthyID {
+		t.Fatalf("unexpected account sequence: %v (dead=%d healthy=%d)", seenAccounts, deadID, healthyID)
+	}
+	if !strings.Contains(seenPrompts[2], "q1_history") || !strings.Contains(seenPrompts[2], "q2_followup") {
+		t.Fatalf("failover fresh prompt must replay full history, got %q", seenPrompts[2])
+	}
+}
+
+func TestStreamGenerateConvRetriesStaleXSRF400(t *testing.T) {
+	resetConversationTestState(t)
+	id := addTestAccount(t, "xsrf-400-retry")
+	acct := accountByID(id)
+	key := xsrfKey(acct.Cookie, 0)
+	xsrfMu.Lock()
+	xsrfCache[key] = xsrfEntry{token: "stale-xsrf", fetched: time.Now()}
+	xsrfMu.Unlock()
+	t.Cleanup(func() { invalidateXSRF(acct.Cookie) })
+
+	oldFetch := fetchAppTokensFn
+	t.Cleanup(func() { fetchAppTokensFn = oldFetch })
+	var fetchCalls atomic.Int32
+	fetchAppTokensFn = func(string, int, string) (xsrfEntry, error) {
+		fetchCalls.Add(1)
+		return xsrfEntry{token: "fresh-xsrf", fetched: time.Now()}, nil
+	}
+
+	var reqATs []string
+	withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(r.Body)
+		if !strings.Contains(r.URL.Path, "StreamGenerate") {
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(")]}'\n[]")), Request: r}, nil
+		}
+		vals, _ := url.ParseQuery(string(raw))
+		at := vals.Get("at")
+		reqATs = append(reqATs, at)
+		if at == "stale-xsrf" {
+			return &http.Response{
+				StatusCode: 400,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`[["er",null,null,null,null,400,null,null,null,[{"48448350":["xsrf","fresh-xsrf"]}]]]`)),
+				Request:    r,
+			}, nil
+		}
+		body := conversationTestRawWithIDs(t, "recovered-after-xsrf", "c_x", "r_2", "rc_2")
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	rtMu.Lock()
+	rtVal.RetryAttempts = 1
+	rtMu.Unlock()
+
+	st := &convState{
+		cid:       "c_x",
+		rid:       "r_1",
+		rcid:      "rc_1",
+		turn:      1,
+		cookie:    acct.Cookie,
+		sapisid:   extractSAPISID(acct.Cookie),
+		isLogin:   true,
+		accountID: id,
+	}
+	res, err := streamGenerateConv("next msg", Models["gemini-3.5-flash-lite"], st, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("expected XSRF 400 self-heal to succeed, got %v", err)
+	}
+	if extractResponseText(res.Raw) != "recovered-after-xsrf" {
+		t.Fatalf("unexpected text: %q", extractResponseText(res.Raw))
+	}
+	if fetchCalls.Load() != 1 || len(reqATs) != 2 || reqATs[0] != "stale-xsrf" || reqATs[1] != "fresh-xsrf" {
+		t.Fatalf("expected stale->fresh XSRF retry, fetchCalls=%d reqATs=%v", fetchCalls.Load(), reqATs)
+	}
+}
+
+func TestStreamGenerateConvArchivedBranchRetriesStaleXSRF400(t *testing.T) {
+	resetConversationTestState(t)
+	id := addTestAccount(t, "branch-xsrf-400")
+	acct := accountByID(id)
+	key := xsrfKey(acct.Cookie, 0)
+	xsrfMu.Lock()
+	xsrfCache[key] = xsrfEntry{token: "stale-branch-xsrf", fetched: time.Now()}
+	xsrfMu.Unlock()
+	t.Cleanup(func() { invalidateXSRF(acct.Cookie) })
+
+	oldFetch := fetchAppTokensFn
+	t.Cleanup(func() { fetchAppTokensFn = oldFetch })
+	var fetchCalls atomic.Int32
+	fetchAppTokensFn = func(string, int, string) (xsrfEntry, error) {
+		fetchCalls.Add(1)
+		return xsrfEntry{token: "fresh-branch-xsrf", fetched: time.Now()}, nil
+	}
+
+	var branchATs []string
+	var streamAT string
+	proxyURL := withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(r.Body)
+		vals, _ := url.ParseQuery(string(raw))
+		if strings.Contains(r.URL.RawQuery, "rpcids="+branchConversationRPC) {
+			at := vals.Get("at")
+			branchATs = append(branchATs, at)
+			if at == "stale-branch-xsrf" {
+				return &http.Response{
+					StatusCode: 400,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`[["er",null,null,null,null,400,null,null,null,[{"48448350":["xsrf","fresh-branch-xsrf"]}]]]`)),
+					Request:    r,
+				}, nil
+			}
+			meta := make([]interface{}, 17)
+			meta[0] = "c_branched"
+			meta[16] = []interface{}{"r_branched", "c_parent", "r_1"}
+			inner, _ := json.Marshal([]interface{}{meta})
+			outer, _ := json.Marshal([]interface{}{[]interface{}{"wrb.fr", branchConversationRPC, string(inner), nil, nil, nil, "generic"}})
+			return &http.Response{
+				StatusCode: 200,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(")]}'\n\n" + string(outer))),
+				Request:    r,
+			}, nil
+		}
+		if strings.Contains(r.URL.RawQuery, "rpcids=hNvQHb") {
+			row := []interface{}{
+				[]interface{}{"c_branched", "r_branched"},
+				nil,
+				nil,
+				[]interface{}{[]interface{}{[]interface{}{"rc_branched"}}, nil, nil, "rc_branched"},
+			}
+			inner, _ := json.Marshal([]interface{}{[]interface{}{row}})
+			outer, _ := json.Marshal([]interface{}{[]interface{}{"wrb.fr", "hNvQHb", string(inner), nil, nil, nil, "generic"}})
+			return &http.Response{
+				StatusCode: 200,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(")]}'\n\n" + string(outer))),
+				Request:    r,
+			}, nil
+		}
+		if strings.Contains(r.URL.Path, "StreamGenerate") {
+			streamAT = vals.Get("at")
+			body := conversationTestRawWithIDs(t, "branch-ok", "c_branched", "r_2", "rc_2")
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(")]}'\n[]")), Request: r}, nil
+	})
+	rtMu.Lock()
+	rtVal.RetryAttempts = 1
+	rtMu.Unlock()
+
+	st := &convState{
+		cid:       "c_parent",
+		rid:       "r_1",
+		rcid:      "rc_1",
+		turn:      1,
+		cookie:    acct.Cookie,
+		sapisid:   extractSAPISID(acct.Cookie),
+		isLogin:   true,
+		accountID: id,
+		archived:  true,
+		proxyID:   99901202,
+		proxyURL:  proxyURL,
+	}
+	res, err := streamGenerateConv("branched msg", Models["gemini-3.5-flash-lite"], st, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("expected archived branch XSRF 400 self-heal to succeed, got %v", err)
+	}
+	if extractResponseText(res.Raw) != "branch-ok" {
+		t.Fatalf("unexpected branch text: %q", extractResponseText(res.Raw))
+	}
+	if fetchCalls.Load() != 1 || len(branchATs) != 2 || branchATs[0] != "stale-branch-xsrf" || branchATs[1] != "fresh-branch-xsrf" || streamAT != "fresh-branch-xsrf" {
+		t.Fatalf("unexpected branch XSRF sequence: fetchCalls=%d branchATs=%v streamAT=%q", fetchCalls.Load(), branchATs, streamAT)
+	}
+}
+
+func TestStreamGenerateConvArchivedBranchChecksAccountBeforeProxyMismatch(t *testing.T) {
+	resetConversationTestState(t)
+	id := addTestAccount(t, "branch-disabled-before-proxy")
+	acct := accountByID(id)
+	if err := accountSetStatus(id, "disabled"); err != nil {
+		t.Fatalf("disable account: %v", err)
+	}
+
+	st := &convState{
+		cid:       "c_parent",
+		rid:       "r_1",
+		rcid:      "rc_1",
+		turn:      1,
+		cookie:    acct.Cookie,
+		sapisid:   extractSAPISID(acct.Cookie),
+		isLogin:   true,
+		accountID: id,
+		archived:  true,
+		proxyID:   999999,
+		proxyURL:  "http://127.0.0.1:65500",
+	}
+	_, err := streamGenerateConv("rewind msg", Models["gemini-3.5-flash-lite"], st, nil, nil, nil)
+	var unusable *convAccountUnusableError
+	if !errors.As(err, &unusable) || !errors.Is(err, errConvAccountDisabled) || unusable.AccountID != id {
+		t.Fatalf("expected convAccountUnusableError wrapping errConvAccountDisabled before proxy mismatch, got %v", err)
+	}
+	if !st.preUpstream {
+		t.Fatalf("expected preUpstream=true so callGeminiConv can failover seamlessly")
+	}
+}
+
+func TestStreamGenerateConvLateAttemptXSRF400DoesNotMarkPreUpstream(t *testing.T) {
+	resetConversationTestState(t)
+	id := addTestAccount(t, "late-attempt-xsrf-400")
+	acct := accountByID(id)
+	key := xsrfKey(acct.Cookie, 0)
+	xsrfMu.Lock()
+	xsrfCache[key] = xsrfEntry{token: "cached-xsrf", fetched: time.Now()}
+	xsrfMu.Unlock()
+	t.Cleanup(func() { invalidateXSRF(acct.Cookie) })
+
+	oldFetch := fetchAppTokensFn
+	t.Cleanup(func() { fetchAppTokensFn = oldFetch })
+	fetchAppTokensFn = func(string, int, string) (xsrfEntry, error) {
+		return xsrfEntry{}, appPageError(302, "https://accounts.google.com/ServiceLogin", acct.Cookie, 0)
+	}
+
+	var streamCalls atomic.Int32
+	withUploadTransport(t, func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "StreamGenerate") {
+			if streamCalls.Add(1) == 1 {
+				return &http.Response{StatusCode: 500, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("server error")), Request: r}, nil
+			}
+			return &http.Response{
+				StatusCode: 400,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`[["er",null,null,null,null,400,null,null,null,[{"48448350":["xsrf","expired"]}]]]`)),
+				Request:    r,
+			}, nil
+		}
+		if strings.Contains(r.URL.Host, "accounts.google.com") {
+			return &http.Response{StatusCode: 401, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("unauth")), Request: r}, nil
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(")]}'\n[]")), Request: r}, nil
+	})
+	rtMu.Lock()
+	rtVal.RetryAttempts = 2
+	rtVal.RetryDelaySec = 0
+	rtMu.Unlock()
+
+	st := &convState{
+		cid:       "c_late",
+		rid:       "r_1",
+		rcid:      "rc_1",
+		turn:      1,
+		cookie:    acct.Cookie,
+		sapisid:   extractSAPISID(acct.Cookie),
+		isLogin:   true,
+		accountID: id,
+	}
+	_, err := streamGenerateConv("next msg", Models["gemini-3.5-flash-lite"], st, nil, nil, nil)
+	var unusable *convAccountUnusableError
+	if !errors.As(err, &unusable) {
+		t.Fatalf("expected convAccountUnusableError on failed XSRF refresh, got %v", err)
+	}
+	if st.preUpstream {
+		t.Fatalf("attempt > 0 hit upstream earlier; preUpstream must remain false")
 	}
 }
 

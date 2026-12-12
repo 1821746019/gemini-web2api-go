@@ -50,12 +50,49 @@ const (
 // 刷新 1PSIDTS 只带这一对。多带实测会 401。
 var rotate1PSIDTSCookies = []string{"__Secure-1PSID", "__Secure-1PSIDTS"}
 
+type psidtsAttemptKind int
+
+const (
+	psidtsAttemptNone psidtsAttemptKind = iota
+	psidtsAttemptOK
+	psidtsAttemptOKWithSIDCC
+	psidtsAttemptAuthFail
+	psidtsAttemptRateLimited
+)
+
+var errRotate1PSIDTSAuthCooldown = errors.New("RotateCookies 1PSIDTS 近期鉴权失败（冷却中，跳过重复保活）")
+
 var (
 	psidtsMu           sync.Mutex
 	psidtsLastAt       = map[int64]time.Time{}
+	psidtsLastKind     = map[int64]psidtsAttemptKind{}
 	accountRotateMapMu sync.Mutex
 	accountRotateMus   = map[int64]*sync.Mutex{}
 )
+
+func hasSIDCCCookieName(names []string) bool {
+	for _, n := range names {
+		if n == "SIDCC" || n == "__Secure-1PSIDCC" || n == "__Secure-3PSIDCC" {
+			return true
+		}
+	}
+	return false
+}
+
+// resetAccountRotateCooldown clears in-memory 1PSIDTS/SIDCC throttle/outcome state when
+// the user replaces, re-enables, or re-syncs an account's cookie.
+func resetAccountRotateCooldown(id int64) {
+	if id <= 0 {
+		return
+	}
+	psidtsMu.Lock()
+	delete(psidtsLastAt, id)
+	delete(psidtsLastKind, id)
+	psidtsMu.Unlock()
+	sidccMu.Lock()
+	delete(sidccLastOKAt, id)
+	sidccMu.Unlock()
+}
 
 func rotateAccountLock(id int64) func() {
 	accountRotateMapMu.Lock()
@@ -93,10 +130,12 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
 	var psidtsErr, sidccErr error
 	interval := configuredRotateInterval()
 
-	c2, n, err := tryRotate1PSIDTS(a.ID, cookie, proxyURL)
+	c2, n, psidtsKind, err := tryRotate1PSIDTS(a.ID, cookie, proxyURL)
 	if err != nil {
 		psidtsErr = err
-		logf("[rotate] 账号 #%d 刷新 1PSIDTS 失败: %v", a.ID, err)
+		if !errors.Is(err, errRotate1PSIDTSAuthCooldown) {
+			logf("[rotate] 账号 #%d 刷新 1PSIDTS 失败: %v", a.ID, err)
+		}
 	} else {
 		cookie = c2
 		names = append(names, n...)
@@ -106,7 +145,21 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
 	if skipWindow < 15*time.Minute {
 		skipWindow = 15 * time.Minute
 	}
-	if extensionSyncedWithin(a.ID, skipWindow) {
+	// 以下情况跳过本次 rotateSIDCC：
+	//  - 1PSIDTS 已明确 401/403（或处于 401/403 60s 冷却中），避免重复打 RotateCookiesPage；
+	//  - 1PSIDTS 刚返回 429（或处于 429 60s 冷却中），避免继续打同一限流端点；
+	//  - 1PSIDTS 本次（或并发调用刚在 60s 内）已顺带刷新 *SIDCC，避免同秒二次 POST 触发 429。
+	if psidtsKind == psidtsAttemptAuthFail {
+		// Short-circuit: session already rejected by Google auth endpoint.
+	} else if psidtsKind == psidtsAttemptRateLimited {
+		if psidtsErr == nil {
+			sidccErr = fmt.Errorf("RotateCookies 1PSIDTS 近期被限流（冷却中，跳过 SIDCC 轮转）")
+		}
+	} else if psidtsKind == psidtsAttemptOKWithSIDCC {
+		// 1PSIDTS rotation already refreshed *SIDCC; skip redundant SIDCC POST.
+	} else if sidccRotatedWithin(a.ID, min1PSIDTSInterval) {
+		// 60s 内刚成功轮转过 SIDCC（如并发保活在锁外排队进入），跳过重复 GET+POST 避免 429。
+	} else if extensionSyncedWithin(a.ID, skipWindow) {
 		// 浏览器扩展近期已推送最新 cookie，由浏览器自身维持 SIDCC，跳过服务端 SIDCC 轮转避免 429。
 	} else if left := sidccBackoffLeft(a.ID); left > 0 {
 		// 不发请求。记成错误，只在 1PSIDTS 也没刷到时才返回，面板按钮据此不显示「保活成功」。
@@ -124,6 +177,7 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
 			sidccErr = err
 			logf("[rotate] 账号 #%d SIDCC 保活失败: %v", a.ID, err)
 		default:
+			noteSIDCCSuccess(a.ID)
 			resetSIDCCBackoff(a.ID)
 			cookie = c3
 			names = append(names, n2...)
@@ -156,21 +210,27 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
 }
 
 // tryRotate1PSIDTS 用哨兵 payload 换发 1PSIDTS。没 __Secure-1PSID 或距上次不足
-// 60 秒就跳过（不算失败）。
-func tryRotate1PSIDTS(id int64, cookie, proxyURL string) (string, []string, error) {
+// 60 秒就跳过；冷却期内沿用上次结果类型，防止并发调用或 401/429 后继续打 rotateSIDCC。
+func tryRotate1PSIDTS(id int64, cookie, proxyURL string) (string, []string, psidtsAttemptKind, error) {
 	if cookieValue(cookie, "__Secure-1PSID") == "" {
-		return cookie, nil, nil
+		return cookie, nil, psidtsAttemptNone, nil
 	}
 	if ok, _ := allow1PSIDTSRotate(id); !ok {
+		psidtsMu.Lock()
+		lastKind := psidtsLastKind[id]
+		psidtsMu.Unlock()
 		logf("[rotate] 账号 #%d 跳过 1PSIDTS 刷新（距上次不足 %s，避免 429）", id, min1PSIDTSInterval)
-		return cookie, nil, nil
+		if lastKind == psidtsAttemptAuthFail {
+			return cookie, nil, psidtsAttemptAuthFail, errRotate1PSIDTSAuthCooldown
+		}
+		return cookie, nil, lastKind, nil
 	}
 	c2, names, err := rotate1PSIDTS(cookie, proxyURL)
-	note1PSIDTSAttempt(id, err)
+	kind := note1PSIDTSAttemptWithNames(id, names, err)
 	if err != nil {
-		return cookie, nil, err
+		return cookie, nil, kind, err
 	}
-	return c2, names, nil
+	return c2, names, kind, nil
 }
 
 func allow1PSIDTSRotate(id int64) (bool, time.Duration) {
@@ -188,19 +248,31 @@ func allow1PSIDTSRotate(id int64) (bool, time.Duration) {
 }
 
 func note1PSIDTSAttempt(id int64, err error) {
+	note1PSIDTSAttemptWithNames(id, nil, err)
+}
+
+func note1PSIDTSAttemptWithNames(id int64, names []string, err error) psidtsAttemptKind {
 	// 成功、401/403、429 都记时间，避免紧接着再打。网络错误不记，允许立刻重试。
+	kind := psidtsAttemptOK
 	if err != nil {
 		msg := err.Error()
-		if !strings.Contains(msg, "HTTP 401") &&
-			!strings.Contains(msg, "HTTP 403") &&
-			!strings.Contains(msg, "HTTP 429") {
-			return
+		switch {
+		case strings.Contains(msg, "HTTP 401"), strings.Contains(msg, "HTTP 403"):
+			kind = psidtsAttemptAuthFail
+		case strings.Contains(msg, "HTTP 429"):
+			kind = psidtsAttemptRateLimited
+		default:
+			return psidtsAttemptNone
 		}
+	} else if hasSIDCCCookieName(names) {
+		kind = psidtsAttemptOKWithSIDCC
 	}
 	psidtsMu.Lock()
 	psidtsLastAt[id] = time.Now()
+	psidtsLastKind[id] = kind
 	psidtsMu.Unlock()
 	saveRotateState()
+	return kind
 }
 
 // rotate1PSIDTS POST 哨兵 payload，把响应里的 Set-Cookie 合并回完整 cookie 串。
@@ -300,12 +372,32 @@ var (
 	sidccMu         sync.Mutex
 	sidccResumeAt   = map[int64]time.Time{}
 	sidccFailStreak = map[int64]int{}
+	sidccLastOKAt   = map[int64]time.Time{}
 	extSyncMu       sync.Mutex
 	extSyncLastAt   = map[int64]time.Time{}
 	rotLastMu       sync.Mutex
 	rotLastAt       = map[int64]time.Time{}
 	rotPersistMu    sync.Mutex
 )
+
+func noteSIDCCSuccess(id int64) {
+	if id <= 0 {
+		return
+	}
+	sidccMu.Lock()
+	sidccLastOKAt[id] = time.Now()
+	sidccMu.Unlock()
+}
+
+func sidccRotatedWithin(id int64, window time.Duration) bool {
+	if id <= 0 || window <= 0 {
+		return false
+	}
+	sidccMu.Lock()
+	last := sidccLastOKAt[id]
+	sidccMu.Unlock()
+	return !last.IsZero() && time.Since(last) < window
+}
 
 func noteAccountRotated(id int64) {
 	if id <= 0 {
