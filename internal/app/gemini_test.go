@@ -608,3 +608,137 @@ func TestDeltaTrackerHoldsPartialCite(t *testing.T) {
 		t.Fatalf("got %q diverged=%v", out, d.diverged)
 	}
 }
+
+// 复现真实场景：上游在流式推进后回溯改写前面段落（包含“只跟了 3 字节就解包 [url](url) -> url”
+// 和“几百字节前的非自动链接段落改写”两类），均不能把后半段正文截断丢弃。
+func TestDeltaTrackerRetroactiveRewriteRealigns(t *testing.T) {
+	t.Run("inline backtick auto-link unwrapped with only 3 trailing bytes (06:32 repro)", func(t *testing.T) {
+		head := "**有走你在 [config.yaml:60](/root/.hermes/config.yaml:60) 里配置的 `auxiliary.title_generation`**。\n\n### 1. 确认确实走了 `deepseek-flash`\n- [agent.log](/root/.hermes/logs/agent.log) 中每次生成标题都有明确记录：\n\n  `Auxiliary title_generation: using deepseek (deepseek-flash) at "
+		wrapped := "[https://api.deepseek.com/v1/](https://api.deepseek.com/v1/)"
+		bare := "https://api.deepseek.com/v1/"
+		after3 := "`\n-"
+		rest := " [state.db](/root/.hermes/state.db) 的 `session_model_usage` 表中均为 deepseek-flash。\n\n### 2. 为什么生成的标题不对\n完整第二段内容。"
+
+		d := &deltaTracker{}
+		var out strings.Builder
+		frames := []string{
+			head + "[https://api.deepseek.com/v1/](https://api.deep",
+			head + wrapped + after3,
+			head + bare + after3 + " [state.db](/root/.hermes/state.db)",
+			head + bare + after3 + rest,
+		}
+		for _, f := range frames {
+			out.WriteString(d.Push(f))
+		}
+		finalText := cleanGeminiText(frames[len(frames)-1])
+		out.WriteString(remainingOf(finalText, d.emitted))
+
+		want := head + bare + after3 + rest
+		if out.String() != want {
+			t.Fatalf("inline auto-link unwrap truncated or mismatched:\ngot:  %q\nwant: %q", out.String(), want)
+		}
+		if d.diverged {
+			t.Fatal("normalized auto-link must not trigger divergence")
+		}
+	})
+
+	t.Run("unwrapIdenticalAutoLinks keeps intentional labels, images, and CommonMark fences intact", func(t *testing.T) {
+		in := "See [DeepSeek](https://api.deepseek.com/v1/) and ![https://example.com/logo.png](https://example.com/logo.png) and `[https://a.b/c_d](https://a.b/c_d)` and [https://a.b/c\\_d](https://a.b/c_d)\n" +
+			"```tool_call``` is inline, followed by [https://ok.test/1](https://ok.test/1)\n" +
+			"````markdown\n```bash\necho \"[https://keep-nested.me](https://keep-nested.me)\"\n```\n````\n" +
+			"~~~md\n[https://keep-tilde.me](https://keep-tilde.me)\n~~~"
+		want := "See [DeepSeek](https://api.deepseek.com/v1/) and ![https://example.com/logo.png](https://example.com/logo.png) and `https://a.b/c_d` and https://a.b/c_d\n" +
+			"```tool_call``` is inline, followed by https://ok.test/1\n" +
+			"````markdown\n```bash\necho \"[https://keep-nested.me](https://keep-nested.me)\"\n```\n````\n" +
+			"~~~md\n[https://keep-tilde.me](https://keep-tilde.me)\n~~~"
+		if got := cleanGeminiText(in); got != want {
+			t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("findRealignedCursor rejects far-away duplicate or silent-drop matches", func(t *testing.T) {
+		filler := strings.Repeat("这是一段用于拉大距离的普通说明正文。", 100)
+		// Backward duplication hazard: edited near tail, short suffix matches an earlier block >2KB away.
+		emitted := "前文 " + "```bash\ngo test ./...\n```" + filler + "后文 ```bash\ngo test ./...\n```"
+		rewritten := "前文 " + "```bash\ngo test ./...\n```" + filler + "后文 ```bash\ngo test -race ./...\n``` 结尾"
+		if pos, ok := findRealignedCursor(rewritten, emitted); ok {
+			t.Fatalf("must reject far backward match that would duplicate >2KB, got pos=%d", pos)
+		}
+		// Forward silent-drop hazard: short suffix edited near tail also appears >1.5KB later.
+		emitted2 := "第一部分：" + strings.Repeat("步骤说明。", 40) + "，确保没有报错。"
+		rewritten2 := "第一部分：" + strings.Repeat("步骤说明。", 40) + "，确保没有任何报错。" + filler + "第二部分，确保没有报错。结尾"
+		if pos, ok := findRealignedCursor(rewritten2, emitted2); ok {
+			t.Fatalf("must reject far forward match that would silently drop middle section, got pos=%d", pos)
+		}
+	})
+
+	prefix := "有走，但标题之所以不对，是因为 T3 Code 注入的提示词头把标题生成带偏了。\n\n1. 确实走了你的 auxiliary.title_generation\n- task: title_generation\n- model: deepseek-flash (deepseek, "
+	oldSpan := "[DeepSeek API](https://api.deepseek.com/v1/)"
+	newSpan := "`https://api.deepseek.com/v1/`"
+	mid := ")\n- 本次消耗：462 input / 11 output tokens\n- 生成后 server.py 会通过 ACP 的 session_info_update 推给宿主。\n\n2. 为什么生成的标题不对\n- Hermes 侧被 <t3_code_instructions> 带偏，Hermes 的 [title_generator.py:63"
+	tail1 := "](file:///path/title_generator.py#L63) 截取了开头 200 字符，"
+	tail2 := "导致真正的问题没有进入标题生成提示词。\n\n3. 修复建议：提取 <user_request> 正文再生成标题。"
+
+	t.Run("retroactive shrink rewrite streams seamlessly", func(t *testing.T) {
+		d := &deltaTracker{}
+		var out strings.Builder
+		frames := []string{
+			prefix + oldSpan + mid[:40],
+			prefix + oldSpan + mid,
+			prefix + newSpan + mid + tail1,
+			prefix + newSpan + mid + tail1 + tail2,
+		}
+		for _, f := range frames {
+			out.WriteString(d.Push(f))
+		}
+		finalText := cleanGeminiText(frames[len(frames)-1])
+		out.WriteString(remainingOf(finalText, d.emitted))
+
+		want := prefix + oldSpan + mid + tail1 + tail2
+		if out.String() != want {
+			t.Fatalf("realigned stream mismatch:\ngot:  %q\nwant: %q", out.String(), want)
+		}
+		if d.diverged {
+			t.Fatal("realigned tracker should not stay diverged")
+		}
+	})
+
+	t.Run("retroactive expand rewrite with toolFenceGate preserves tail and tool calls", func(t *testing.T) {
+		d := &deltaTracker{}
+		var clientOut strings.Builder
+		gate := newToolFenceGate(func(s string) { clientOut.WriteString(s) })
+		toolBlock := "\n```tool_call\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"title_generator.py\"}}\n```"
+		frames := []string{
+			prefix + newSpan + mid,
+			prefix + oldSpan + mid + tail1,
+			prefix + oldSpan + mid + tail1 + tail2 + toolBlock,
+		}
+		for _, f := range frames {
+			if delta := d.Push(f); delta != "" {
+				gate.Push(delta)
+			}
+		}
+		finalRaw := cleanGeminiText(frames[len(frames)-1])
+		finalText, calls := parseToolCalls(finalRaw)
+		if len(calls) != 1 || calls[0].Function.Name != "read_file" {
+			t.Fatalf("expected 1 tool call, got %+v", calls)
+		}
+		clientOut.WriteString(remainingOf(finalText, gate.Sent()))
+		wantClient := prefix + newSpan + mid + tail1 + tail2 + "\n"
+		if strings.TrimSpace(clientOut.String()) != strings.TrimSpace(wantClient) {
+			t.Fatalf("client output mismatch:\ngot:  %q\nwant: %q", clientOut.String(), wantClient)
+		}
+	})
+
+	t.Run("retroactive shrink with fewer new bytes than shrinkage still emits delta", func(t *testing.T) {
+		d := &deltaTracker{}
+		var out strings.Builder
+		out.WriteString(d.Push(prefix + oldSpan + mid))
+		shortTail := "](file)"
+		out.WriteString(d.Push(prefix + newSpan + mid + shortTail))
+		want := prefix + oldSpan + mid + shortTail
+		if out.String() != want {
+			t.Fatalf("shrink-then-short-append mismatch:\ngot:  %q\nwant: %q", out.String(), want)
+		}
+	})
+}

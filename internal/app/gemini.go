@@ -482,25 +482,124 @@ func trimUnstableTrailingLink(s string) string {
 }
 
 // Push 吃进一帧的累积全文，返回相对上一次的增量；没有新增或无法安全 diff 时返回 ""。
-// 前缀失配时不猜续发点（猜错会给客户端发重复或缺字的内容），只记一条日志：位置和长度
-// 够判断是哪种改写，不含正文。
+// 当上游在已发正文的较早位置做了回溯改写（如延迟的 URL 自动链接化或引用标记重排）导致
+// 严格前缀失配时，通过已发文本的末尾锚点在新帧中重新对齐续发点，既不重复发送已发内容，
+// 也不丢弃后续正文；只有在无法安全对齐时才跳过并记日志。
 func (d *deltaTracker) Push(fullText string) string {
 	safe := trimUnstableTrailingLink(cleanGeminiText(fullText))
+	if safe == d.emitted {
+		return ""
+	}
+	if strings.HasPrefix(safe, d.emitted) {
+		delta := safe[len(d.emitted):]
+		d.emitted = safe
+		d.diverged = false
+		return delta
+	}
+	// 更短的前缀帧（乱序到达或帧尾暂扣）直接跳过，不改 emitted。
+	if strings.HasPrefix(d.emitted, safe) {
+		return ""
+	}
+	if cursor, ok := findRealignedCursor(safe, d.emitted); ok {
+		cp := commonPrefixLen(safe, d.emitted)
+		logf("[stream] 上游回溯改写了已发正文（公共前缀 %d 字节），已按尾锚点重对齐继续转发（已发 %d → 对齐 %d / 新帧 %d 字节）",
+			cp, len(d.emitted), cursor, len(safe))
+		delta := safe[cursor:]
+		d.emitted = safe
+		d.diverged = false
+		return delta
+	}
 	if len(safe) <= len(d.emitted) {
 		return ""
 	}
-	if !strings.HasPrefix(safe, d.emitted) {
-		if !d.diverged {
-			d.diverged = true
-			logf("[stream] 上游改写了已发出的正文，之后的增量无法安全转发：已发 %d 字节，新帧 %d 字节，公共前缀 %d 字节",
-				len(d.emitted), len(safe), commonPrefixLen(safe, d.emitted))
-		}
-		return ""
+	if !d.diverged {
+		d.diverged = true
+		logf("[stream] 上游改写了已发出的正文，之后的增量无法安全转发：已发 %d 字节，新帧 %d 字节，公共前缀 %d 字节",
+			len(d.emitted), len(safe), commonPrefixLen(safe, d.emitted))
 	}
-	delta := safe[len(d.emitted):]
-	d.emitted = safe
-	return delta
+	return ""
 }
+
+// findRealignedCursor 在发生回溯改写的新帧 full 中，用已发文本 emitted 的末尾锚点定位
+// 已发内容的结束位置，以便从该位置继续无缝续发而不产生重复或截断。
+// 必须限制最大位移窗口，避免短锚点（16~31 字节）在远端重复段落误匹配导致大段重复或静默丢字。
+func findRealignedCursor(full, emitted string) (int, bool) {
+	cp := commonPrefixLen(full, emitted)
+	tailAvail := len(emitted) - cp
+	const (
+		minAnchor     = 16
+		shortMaxShift = 256
+	)
+	if tailAvail < minAnchor {
+		return 0, false
+	}
+
+	longMaxShift := len(emitted) / 4
+	if longMaxShift < 256 {
+		longMaxShift = 256
+	}
+	if longMaxShift > 1024 {
+		longMaxShift = 1024
+	}
+
+	maxAnchor := min(tailAvail, 96)
+	tried := 0
+	for _, target := range []int{maxAnchor, 64, 32, 24, minAnchor} {
+		if target > maxAnchor || target < minAnchor || target == tried {
+			continue
+		}
+		tried = target
+		start := len(emitted) - target
+		for start < len(emitted) && !utf8ByteStart(emitted[start]) {
+			start++
+		}
+		anchor := emitted[start:]
+		if len(anchor) < minAnchor {
+			continue
+		}
+
+		shiftLimit := longMaxShift
+		if len(anchor) < 32 {
+			shiftLimit = shortMaxShift
+		}
+
+		// 只在公共前缀之后、且位移在合理范围内的候选位置中查找锚点。
+		search := full[cp:]
+		bestPos := -1
+		bestDist := shiftLimit + 1
+		inWindowMatches := 0
+		for off := 0; off < len(search); {
+			rel := strings.Index(search[off:], anchor)
+			if rel < 0 {
+				break
+			}
+			endPos := cp + off + rel + len(anchor)
+			dist := endPos - len(emitted)
+			if dist < 0 {
+				dist = -dist
+			}
+			if dist <= shiftLimit {
+				inWindowMatches++
+				if dist < bestDist {
+					bestDist = dist
+					bestPos = endPos
+				}
+			}
+			off += rel + 1
+		}
+		if inWindowMatches == 0 {
+			continue
+		}
+		// 短锚点（<32 字节）在窗口内必须唯一命中才接受；长锚点按最接近 len(emitted) 消歧。
+		if len(anchor) < 32 && inWindowMatches > 1 {
+			continue
+		}
+		return bestPos, true
+	}
+	return 0, false
+}
+
+func utf8ByteStart(b byte) bool { return b&0xC0 != 0x80 }
 
 func commonPrefixLen(a, b string) int {
 	n := min(len(a), len(b))
@@ -1655,7 +1754,90 @@ var codeArtifactRe = regexp.MustCompile("(?s)```(?:python|javascript|text)\\?cod
 var codeMarkerRe = regexp.MustCompile("```(python|javascript|text)\\?code_(?:reference|stdout)&code_event_index=\\d+")
 
 func cleanGeminiText(text string) string {
-	return strings.TrimSpace(stripCiteMarkers(codeArtifactRe.ReplaceAllString(text, "")))
+	return strings.TrimSpace(unwrapIdenticalAutoLinks(stripCiteMarkers(codeArtifactRe.ReplaceAllString(text, ""))))
+}
+
+var identicalAutoLinkRe = regexp.MustCompile(`\[(https?://[^\s\]]+)\]\((https?://[^\s)]+)\)`)
+
+// nextMarkdownFenceState 按 CommonMark 围栏规则追踪多行代码块状态（支持 ```、````、~~~），
+// 避免行首行内反引号（如 ```tool_call``` ...）或单行围栏把状态永久翻转。
+func nextMarkdownFenceState(line string, fenceChar byte, fenceLen int) (byte, int, bool) {
+	trimmed := strings.TrimLeft(line, " \t")
+	if len(trimmed) < 3 {
+		return fenceChar, fenceLen, false
+	}
+	ch := trimmed[0]
+	if ch != '`' && ch != '~' {
+		return fenceChar, fenceLen, false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return fenceChar, fenceLen, false
+	}
+	rest := trimmed[n:]
+	if fenceLen == 0 {
+		// CommonMark: backtick fence info string cannot contain backticks (rules out inline spans and single-line fences).
+		if ch == '`' && strings.ContainsRune(rest, '`') {
+			return 0, 0, false
+		}
+		return ch, n, true
+	}
+	if ch == fenceChar && n >= fenceLen && strings.Trim(rest, " \t\r") == "" {
+		return 0, 0, true
+	}
+	return fenceChar, fenceLen, false
+}
+
+// unwrapIdenticalAutoLinks 把 Gemini 网页端流式过程中临时插入的冗余自动链接
+// `[https://x](https://x)` 还原为裸 URL `https://x`（多行代码围栏内与图片 `![url](url)` 不动）。
+// 实测 Gemini 在行内反引号或正文里吐 URL 时，会先包成 `[url](url)`，几帧后再
+// 回溯解包回 `url`；若后面只跟了极少字符，严格前缀和尾锚点都对不上从而导致截断。
+// 清洗阶段统一解包后，改写前后两帧逐字节一致，从根源消除这类流式中断。
+func unwrapIdenticalAutoLinks(text string) string {
+	if !strings.Contains(text, "](http") {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	var fenceChar byte
+	fenceLen := 0
+	for i, l := range lines {
+		var isFence bool
+		fenceChar, fenceLen, isFence = nextMarkdownFenceState(l, fenceChar, fenceLen)
+		if isFence || fenceLen > 0 || !strings.Contains(l, "](http") {
+			continue
+		}
+		if trimmed := strings.TrimLeft(l, " \t"); strings.HasPrefix(trimmed, toolFenceOpen) &&
+			classifyToolFenceOpen(0, true, trimmed[len(toolFenceOpen):], true) == fenceOpenMatch {
+			continue
+		}
+		matches := identicalAutoLinkRe.FindAllStringSubmatchIndex(l, -1)
+		if len(matches) == 0 {
+			continue
+		}
+		var b strings.Builder
+		last := 0
+		for _, m := range matches {
+			start, end := m[0], m[1]
+			label, href := l[m[2]:m[3]], l[m[4]:m[5]]
+			// 保留 Markdown 图片语法 ![url](url)
+			if start > 0 && l[start-1] == '!' {
+				continue
+			}
+			if label == href || strings.ReplaceAll(label, `\_`, `_`) == href {
+				b.WriteString(l[last:start])
+				b.WriteString(href)
+				last = end
+			}
+		}
+		if last > 0 {
+			b.WriteString(l[last:])
+			lines[i] = b.String()
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // citeMarkerAnyRe 是 citeMarkerRe 去掉行首锚点的版本，在正文里逐处删。
@@ -1669,13 +1851,12 @@ func stripCiteMarkers(text string) string {
 		return text
 	}
 	lines := strings.Split(text, "\n")
-	inFence := false
+	var fenceChar byte
+	fenceLen := 0
 	for i, l := range lines {
-		if strings.HasPrefix(strings.TrimSpace(l), "```") {
-			inFence = !inFence
-			continue
-		}
-		if !inFence {
+		var isFence bool
+		fenceChar, fenceLen, isFence = nextMarkdownFenceState(l, fenceChar, fenceLen)
+		if !isFence && fenceLen == 0 {
 			lines[i] = citeMarkerAnyRe.ReplaceAllString(l, "")
 		}
 	}

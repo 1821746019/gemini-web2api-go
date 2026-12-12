@@ -339,7 +339,19 @@ func TestParseAndGateParallelToolCalls(t *testing.T) {
 		}
 	})
 
-	t.Run("prompt allows parallel tool calls", func(t *testing.T) {
+	t.Run("json array with embedded backticks and streaming gate", func(t *testing.T) {
+		full := "before\n```tool_call\n[" + fencedArgsCall + `,{"name":"read_file","arguments":{"path":"b.go"}}]` + "\n```\nafter"
+		streamed := feed(t, chars(full))
+		text, calls := parseToolCalls(full)
+		if strings.TrimSpace(streamed) != "before\n\nafter" {
+			t.Fatalf("array embedded backticks streamed mismatch: %q", streamed)
+		}
+		if text != "before\n\nafter" || len(calls) != 2 || calls[0].Function.Name != "write_file" || calls[1].Function.Name != "read_file" {
+			t.Fatalf("array embedded backticks parse mismatch: text=%q calls=%+v", text, calls)
+		}
+	})
+
+	t.Run("prompt instructs per-call blocks and forbids built-in sandbox", func(t *testing.T) {
 		prompt := buildPrompt(
 			[]map[string]interface{}{{"role": "user", "content": "read two files"}},
 			conversationTestTools(),
@@ -348,8 +360,167 @@ func TestParseAndGateParallelToolCalls(t *testing.T) {
 		if strings.Contains(prompt, "do not output more than one tool_call") {
 			t.Fatalf("prompt must no longer forbid parallel tool calls")
 		}
-		if !strings.Contains(prompt, "Parallel tool calls ARE supported") {
-			t.Fatalf("prompt should explicitly instruct parallel tool calls")
+		for _, want := range []string{
+			"Parallel tool calls ARE supported",
+			"one JSON object per block",
+			"local agent session",
+			"NEVER invoke your built-in Linux sandbox",
+			"NEVER call your built-in Linux sandbox",
+		} {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("prompt missing %q:\n%s", want, prompt)
+			}
 		}
 	})
+
+	t.Run("assistant history formats multi-tool turn as separate blocks", func(t *testing.T) {
+		msgs := []map[string]interface{}{
+			{"role": "user", "content": "check two files"},
+			{
+				"role":    "assistant",
+				"content": "",
+				"tool_calls": []interface{}{
+					conversationTestCall("c1", "read_file", `{"path":"a.go"}`),
+					conversationTestCall("c2", "read_file", `{"path":"b.go"}`),
+				},
+			},
+			{"role": "tool", "name": "read_file", "tool_call_id": "c1", "content": "A"},
+			{"role": "tool", "name": "read_file", "tool_call_id": "c2", "content": "B"},
+		}
+		got := buildPrompt(msgs, nil, nil)
+		if strings.Count(got, "```tool_call") != 2 {
+			t.Fatalf("expected multi-tool assistant history to use 2 separate tool_call fences, got %d:\n%s", strings.Count(got, "```tool_call"), got)
+		}
+	})
+}
+
+func TestToolFenceIgnoresInlineProseMentions(t *testing.T) {
+	cases := []struct {
+		name string
+		full string
+	}{
+		{
+			name: "four-backtick inline tool_call in Chinese prose (screenshot repro)",
+			full: "2. 系统指令与行为规范\n1. 本地宿主执行指令（最高优先级）：要求始终作为本地代理在宿主机执行，通过 ````tool_call```` 代码块调用已声明的工具。\n2. 其它规则：继续完整输出，不能截断。",
+		},
+		{
+			name: "four-backtick wrapped triple-backtick inline tool_call",
+			full: "通过 ```` ```tool_call``` ```` 围栏调用宿主工具，然后输出后续章节。\n\n### 第三节\n全部内容完整保留。",
+		},
+		{
+			name: "inline triple-backtick tool_call in prose",
+			full: "Emit a ```tool_call``` block to invoke host tools.\nNext section continues normally.",
+		},
+		{
+			name: "inline unclosed prose mention followed by text",
+			full: "协议说明：使用 ```tool_call 围栏执行命令，不会吞掉后面内容。",
+		},
+		{
+			name: "inline prose mention at very end of reply",
+			full: "工具调用使用标记 ```tool_call",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			final, calls, why := parseToolCallsDiag(c.full)
+			if len(calls) != 0 || why != "" || final != strings.TrimSpace(c.full) {
+				t.Fatalf("parseToolCallsDiag swallowed prose: calls=%d why=%q final=%q want=%q", len(calls), why, final, strings.TrimSpace(c.full))
+			}
+			for _, chunks := range [][]string{
+				{c.full},
+				chars(c.full),
+				// Split right after the first backtick of a 4-backtick run if present.
+				{c.full[:len(c.full)/2], c.full[len(c.full)/2:]},
+			} {
+				streamed := feed(t, chunks)
+				combined := streamed + remainingOf(final, streamed)
+				if strings.TrimSpace(combined) != final {
+					t.Fatalf("streamed+remaining mismatch: streamed=%q combined=%q want=%q", streamed, combined, final)
+				}
+			}
+		})
+	}
+
+	t.Run("inline prose mention followed by real tool_call block still parses real call", func(t *testing.T) {
+		full := "说明：通过 ````tool_call```` 调用宿主工具。\n```tool_call\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}\n```\n完成。"
+		streamed := feed(t, chars(full))
+		final, calls := parseToolCalls(full)
+		if len(calls) != 1 || calls[0].Function.Name != "read_file" {
+			t.Fatalf("expected 1 real tool call, got %+v", calls)
+		}
+		want := "说明：通过 ````tool_call```` 调用宿主工具。\n\n完成。"
+		if final != want {
+			t.Fatalf("final=%q want=%q", final, want)
+		}
+		if strings.TrimSpace(streamed+remainingOf(final, streamed)) != want {
+			t.Fatalf("streamed mismatch: %q", streamed)
+		}
+	})
+
+	t.Run("unparseable tool_call example does not swallow later code block sections", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			full string
+			want string
+		}{
+			{
+				name: "standalone 3-backtick close",
+				full: "1. 示例：\n```tool_call\n{\"name\": \"func_name\", \"arguments\": {...}}\n```\n\n2. 其它规则：\n```bash\necho hi\n```\n结束。",
+				want: "1. 示例：\n\n\n2. 其它规则：\n```bash\necho hi\n```\n结束。",
+			},
+			{
+				name: "4-backtick close",
+				full: "1. 示例：\n```tool_call\n{\"name\": bad}\n````\n\n2. 其它规则：\n```bash\necho hi\n```\n结束。",
+				want: "1. 示例：\n\n\n2. 其它规则：\n```bash\necho hi\n```\n结束。",
+			},
+			{
+				name: "same-line EOL close",
+				full: "1. 示例：\n```tool_call\n{\"name\": bad} trailing```\n\n2. 其它规则：\n```bash\necho hi\n```\n结束。",
+				want: "1. 示例：\n\n\n2. 其它规则：\n```bash\necho hi\n```\n结束。",
+			},
+			{
+				name: "unbalanced inner language tag inside broken JSON",
+				full: "1. 示例：\n```tool_call\n{\"name\": bad, \"msg\": \"Use ```bash for shell\"}\n```\n\n2. 其它规则：\n```bash\necho hi\n```\n结束。",
+				want: "1. 示例：\n\n\n2. 其它规则：\n```bash\necho hi\n```\n结束。",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				final, calls, why := parseToolCallsDiag(tc.full)
+				if len(calls) != 0 || why == "" {
+					t.Fatalf("expected unparseable example dropped with reason, got calls=%d why=%q", len(calls), why)
+				}
+				if final != tc.want {
+					t.Fatalf("later section was swallowed: got=%q want=%q", final, tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestRemainingOfHandlesTrimmedWhitespace(t *testing.T) {
+	if got := remainingOf("", "\n"); got != "" {
+		t.Fatalf("leading newline before pure tool_call should yield empty, got %q", got)
+	}
+	if got := remainingOf("开始了。", "开始了。\n"); got != "" {
+		t.Fatalf("trailing newline before fence should yield empty, got %q", got)
+	}
+	if got := remainingOf("...", "\n\n...\n"); got != "" {
+		t.Fatalf("surrounding whitespace trimmed by parseToolCalls should yield empty, got %q", got)
+	}
+	if got := remainingOf("你好世界", "\n你好"); got != "世界" {
+		t.Fatalf("leading whitespace trimmed must still flush unsent tail, got %q", got)
+	}
+	if got := remainingOf("Checking...\nDone!", "Checking...\n\n"); got != "Done!" {
+		t.Fatalf("trailing whitespace shrinkage must flush remaining tail, got %q", got)
+	}
+	if got := remainingOf("Checking...\nhttps://example.com", "Checking... "); got != "\nhttps://example.com" {
+		t.Fatalf("trailing space before held URL must flush remaining tail, got %q", got)
+	}
+	if got := remainingOf("参考 [文档](https://a.b/x) 并继续阅读后面的详细说明内容。接下来继续", "参考 https://a.b/x 并继续阅读后面的详细说明内容\u3000"); got != "。接下来继续" {
+		t.Fatalf("multi-byte Unicode space vs CJK punctuation must not split UTF-8 rune, got %q", got)
+	}
+	if got := remainingOf("abcxyz", "abcdef"); got != "" {
+		t.Fatalf("true divergence must still abort tail flush, got %q", got)
+	}
 }

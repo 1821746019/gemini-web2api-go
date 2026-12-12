@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const Version = "4.34.1"
@@ -495,7 +497,26 @@ func sentText(res *StreamResult, gate *toolFenceGate) string {
 	return res.Emitted
 }
 
+// commonPrefixRunes 返回 a 和 b 共享前缀的字节长度，严格对齐到完整 UTF-8 字符边界，
+// 避免在多字节空白（如 \u3000、\u00A0）与同首字节标点（如 。、«）之间切出非法 UTF-8。
+func commonPrefixRunes(a, b string) int {
+	n := 0
+	for len(a) > 0 && len(b) > 0 {
+		ra, sa := utf8.DecodeRuneInString(a)
+		rb, sb := utf8.DecodeRuneInString(b)
+		if ra != rb || sa != sb {
+			break
+		}
+		n += sa
+		a = a[sa:]
+		b = b[sb:]
+	}
+	return n
+}
+
 // remainingOf 返回 full 里还没发出去的尾巴。emitted 为空时返回全文。
+// parseToolCalls 收尾会 TrimSpace，而流式围栏闸门可能已先发出前导或尾随空白（如围栏前的 \n）；
+// 对仅因首尾空白裁剪/收缩产生的前缀差异做精确对齐，既避免丢掉未发正文，也不误报“收尾补发放弃”。
 func remainingOf(full, emitted string) string {
 	if emitted == "" {
 		return full
@@ -503,7 +524,33 @@ func remainingOf(full, emitted string) string {
 	if strings.HasPrefix(full, emitted) {
 		return full[len(emitted):]
 	}
-	// 前缀对不上（上游中途改写过），已发的收不回，不再补发以免重复。
+	trimmedLead := strings.TrimLeftFunc(emitted, unicode.IsSpace)
+	if trimmedLead == "" {
+		return full
+	}
+	if strings.HasPrefix(full, trimmedLead) {
+		return full[len(trimmedLead):]
+	}
+	trimmedRight := strings.TrimRightFunc(emitted, unicode.IsSpace)
+	ws := emitted[len(trimmedRight):]
+	trimmedBoth := strings.TrimSpace(emitted)
+	if trimmedBoth == full {
+		return ""
+	}
+	if trimmedBoth != "" && strings.HasPrefix(full, trimmedBoth) {
+		rest := full[len(trimmedBoth):]
+		return rest[commonPrefixRunes(rest, ws):]
+	}
+	if cursor, ok := findRealignedCursor(full, emitted); ok {
+		return full[cursor:]
+	}
+	if trimmedRight != emitted {
+		if cursor, ok := findRealignedCursor(full, trimmedRight); ok {
+			rest := full[cursor:]
+			return rest[commonPrefixRunes(rest, ws):]
+		}
+	}
+	// 前缀对不上（上游中途改写过且尾锚点无法安全对齐），已发的收不回，不再补发以免重复。
 	logf("[stream] 收尾补发放弃：已发内容不是最终正文的前缀（已发 %d 字节，最终 %d 字节，公共前缀 %d 字节）",
 		len(emitted), len(full), commonPrefixLen(full, emitted))
 	return ""
