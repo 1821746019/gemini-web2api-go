@@ -48,7 +48,7 @@ func TestGeminiAPIToMessagesFunctionCalling(t *testing.T) {
 		`You MUST call the tool "get_weather"`,
 		"weather in Paris?",
 		"```tool_call\n{\"name\": \"get_weather\", \"arguments\": {\"city\":\"Paris\"}}\n```",
-		"[Tool result for get_weather]: 18C sunny",
+		`<ToolOutput tool="get_weather">18C sunny</ToolOutput>`,
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt missing %q\n---\n%s", want, prompt)

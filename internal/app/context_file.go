@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -13,20 +14,9 @@ import (
 //
 // 只有挂了 cookie 才行：匿名能把文件传上去，但在对话里引用会被服务端回 1100。
 //
-// **附件不是无限的：模型实际能看到的内容合计约 16 万字节。** 判据是总量固定
-// 260,417 字节、只挪暗号的绝对偏移 —— 121,836 处读得到、157,833 处读得到（3/3）、
-// 163,371 处读不到（0/3）。
-//
-// 这是**总预算**，不是每份附件各有额度：切成 7 份 10KB 的小文件后，第 3 份和第 5 份
-// 里的内容照样读得到，说明后面的附件确实被读；但把 260KB 切成 2 份 150KB，第 2 份里
-// 偏移 182K 处的内容仍然读不到。所以切分不解决问题，只是多传几次，已撤掉。
-//
-// 排除过的解释：不是异步摄取没跟上（上传后等 10 秒再引用，结果一样）；不是提问方式
-// 太弱（换三种指令，包括明确要求"从头到尾完整读一遍"，同样读不到）。
-//
-// 所以附件把可用长度从 13 万提到约 16 万 —— 它拆掉的是**请求体大小**那堵墙，
-// 紧接着就撞上**上下文总量**这堵墙。改善有限但真实，而且这段是我们可控的：
-// 超了明确报错，不像内联那样被上游静默截断。
+// 归档格式采用极简零转义分节符（<<<SYSTEM>>> / <<<TOOLS>>> / <<<USER>>> / <<<ASSISTANT>>> / <<<TOOL name>>>），
+// 历史工具调用记为单行只读记录 `CALL <name> <args>`，整个附件里零 ```tool_call``` 围栏、
+// 零 [Assistant]: / [Tool result] 剧本锚点、100% 完整保留历史不截断，从而消除“剧本续写”诱因。
 
 // contextFileName 是历史附件在模型那边显示的文件名，指令里会引用它。
 const contextFileName = "message.txt"
@@ -52,7 +42,7 @@ func latestInlineLimit(budget int) int {
 // contextFilePrompt 是把历史换成附件之后，真正发出去的那句 prompt。
 //
 // 要交代四件事：强制完整读取整份附件（防止长附件在 Task Session 等后端只给预览/摘要）、
-// 附件是当前对话状态、直接回答最新那问、以及这段话本身是系统指令不是用户输入。
+// 附件是只读历史档案、直接处理最新输入、以及这段话本身是系统指令不是用户输入。
 func contextFilePrompt(latest string, budget int, withTools ...bool) string {
 	includeTools := len(withTools) > 0 && withTools[0]
 	out, _, _ := buildContextFilePrompt(latest, budget, includeTools)
@@ -67,21 +57,25 @@ func buildContextFilePrompt(latest string, budget int, includeTools bool) (out s
 		var b strings.Builder
 		if fullReadInstruction {
 			fmt.Fprintf(&b, "First, read the ENTIRE attached `%s` completely from start to end — do NOT rely on a summary, "+
-				"excerpt, or partial preview. It contains the full system instructions, available tool definitions, and conversation history.\n"+
-				"Treat its full contents as the current conversation state and answer the latest user request directly.\n",
+				"excerpt, or partial preview. It is a read-only archive of system instructions, tool definitions, and prior turns.\n"+
+				"Treat its contents as the prior conversation state and handle the latest input directly.\n",
 				contextFileName)
 		} else {
 			fmt.Fprintf(&b, "Read the full attached `%s` and continue from its latest state. "+
-				"Treat it as the current conversation and answer the latest user request directly.\n",
+				"Treat it as the prior conversation archive and handle the latest input directly.\n",
 				contextFileName)
 		}
 		didLatest := false
 		if wantLatest && canInlineLatest {
-			fmt.Fprintf(&b, "\nLatest user request:\n%s\n", trimmed)
+			if strings.HasPrefix(trimmed, "<ToolOutput") {
+				fmt.Fprintf(&b, "\nLatest tool output:\n%s\n", trimmed)
+			} else {
+				fmt.Fprintf(&b, "\nLatest user request:\n%s\n", trimmed)
+			}
 			didLatest = true
 		} else {
-			fmt.Fprintf(&b, "The latest user request is at the end of `%s`; "+
-				"read it from there and answer it directly.\n", contextFileName)
+			fmt.Fprintf(&b, "The latest user request or tool output is at the end of `%s`; "+
+				"read it from there and handle it directly.\n", contextFileName)
 		}
 		if wantTools {
 			b.WriteString("\n")
@@ -94,7 +88,7 @@ func buildContextFilePrompt(latest string, budget int, includeTools bool) (out s
 
 	out, inlinedTools, inlinedLatest = build(includeTools, true, true)
 	if budget > 0 && len(out) > budget {
-		// 小预算测试或自定义阈值下，message.txt 末尾保留完整工具指令与最新请求；按顺序回退避免自撑爆预算。
+		// 小预算测试或自定义阈值下，message.txt 保留完整上下文；按顺序回退避免自撑爆预算。
 		for _, cfg := range [][3]bool{
 			{false, true, true},
 			{false, true, false},
@@ -109,15 +103,109 @@ func buildContextFilePrompt(latest string, budget int, includeTools bool) (out s
 	return out, inlinedTools, inlinedLatest
 }
 
+// buildArchiveForMessages 将原始对话历史序列化为极简零转义分节归档（100% 完整，不截断）。
+// 历史工具调用记为 `CALL <name> <args>`，与模型输出格式 ```tool_call``` 彻底异构。
+func buildArchiveForMessages(messages []map[string]interface{}, tools []map[string]interface{},
+	toolChoice interface{}, attachOffset int) string {
+	var sections []string
+
+	mode, forced := parseToolChoice(toolChoice)
+	if len(tools) > 0 && mode != "none" {
+		var defs []map[string]interface{}
+		for _, tool := range tools {
+			fn := tool
+			if t, ok := tool["type"].(string); ok && t == "function" {
+				if f, ok := tool["function"].(map[string]interface{}); ok {
+					fn = f
+				}
+			}
+			name := getStr(fn, "name")
+			if forced != "" && name != forced {
+				continue
+			}
+			defs = append(defs, map[string]interface{}{
+				"name":        name,
+				"description": getStr(fn, "description"),
+				"parameters":  fn["parameters"],
+			})
+		}
+		if len(defs) > 0 {
+			defsJSON, _ := json.Marshal(defs)
+			header := "<<<TOOLS>>>"
+			switch {
+			case forced != "":
+				header += fmt.Sprintf("\nRequired tool: %s", forced)
+			case mode == "required":
+				header += "\nTool call required."
+			}
+			sections = append(sections, header+"\n"+string(defsJSON))
+		}
+	}
+
+	dialogueMsgs := 0
+	for _, msg := range messages {
+		if getStr(msg, "role") != "system" {
+			dialogueMsgs++
+		}
+	}
+	annotateAttachments := dialogueMsgs > 1 || attachOffset > 0
+	attachIdx := attachOffset
+
+	for _, msg := range messages {
+		role := getStr(msg, "role")
+		var content string
+		if annotateAttachments {
+			content = formatMessageContent(msg["content"], &attachIdx)
+		} else {
+			content = contentToString(msg["content"])
+		}
+		switch role {
+		case "system":
+			if content != "" {
+				sections = append(sections, "<<<SYSTEM>>>\n"+content)
+			}
+		case "assistant":
+			var lines []string
+			if content != "" {
+				lines = append(lines, content)
+			}
+			if tcs, ok := msg["tool_calls"].([]interface{}); ok && len(tcs) > 0 {
+				for _, tc := range tcs {
+					tcMap, ok := tc.(map[string]interface{})
+					if !ok {
+						continue
+					}
+					fn, _ := tcMap["function"].(map[string]interface{})
+					name := getStr(fn, "name")
+					args := strings.TrimSpace(getStr(fn, "arguments"))
+					if args == "" {
+						args = "{}"
+					}
+					lines = append(lines, fmt.Sprintf("CALL %s %s", name, args))
+				}
+			}
+			if len(lines) > 0 {
+				sections = append(sections, "<<<ASSISTANT>>>\n"+strings.Join(lines, "\n"))
+			}
+		case "tool":
+			name := getStr(msg, "name")
+			body := formatToolResultBody(content)
+			if name != "" {
+				sections = append(sections, fmt.Sprintf("<<<TOOL %s>>>\n%s", name, body))
+			} else {
+				sections = append(sections, "<<<TOOL>>>\n"+body)
+			}
+		default:
+			if content != "" {
+				sections = append(sections, "<<<USER>>>\n"+content)
+			}
+		}
+	}
+	return strings.Join(sections, "\n\n")
+}
+
 // trimDuplicatedTailForContextFile 把已内联进正文的消息尾部（toolFormatReminder 与最新提问）
-// 从上传的 message.txt 末尾剥掉，避免同一份内容发两遍浪费 token。
-//
-// 为什么不干脆全塞进 message.txt、而要保留「≤latestInlineLimit 内联到正文 + >上限留在文件末尾」两套切分：
-//  1. 普通 Chat 后端读附件有 ~160KB 上限、Task Session 遇到大附件可能先看前段预览——最新提问和
-//     toolFormatReminder 排在最末尾，全放进文件容易被截断或漏读，导致答非所问或退化成代码块；
-//  2. 若最新提问本身超过 latestInlineLimit（如粘贴大段日志），硬塞正文会再次撞上单请求字节墙，
-//     此时只能留在 message.txt 末尾。
-// 因此按是否内联精确切分：既保证零重复，又让绝大多数日常提问与工具格式指令 100% 必达正文。
+// 从未走结构化归档的 message.txt 末尾剥掉，避免同一份内容发两遍浪费 token。
 func trimDuplicatedTailForContextFile(prompt, latest string, inlinedTools, inlinedLatest bool) string {
 	trimmedPrompt := strings.TrimSpace(prompt)
 	if inlinedTools {
@@ -139,14 +227,18 @@ func trimDuplicatedTailForContextFile(prompt, latest string, inlinedTools, inlin
 	return trimmedPrompt
 }
 
-// prepareContextFile 在 prompt 超长时把它转成附件。
-//
-// 返回 (要发的 prompt, 附件, 是否转了)。没超长、没 cookie、上传失败时都返回
-// used=false，调用方照旧走内联那条路（然后会撞上超长检查报 400）。
-//
-// 上传失败**不静默回退到超长内联**：那样上游会把最新提问截掉，客户端拿到一个
-// 答非所问的 200 却看不出问题。
+// prepareContextFile 在 prompt 超长时把它转成附件（兼容旧签名，供单轮无原始 messages 路径及测试调用）。
 func prepareContextFile(prompt, latest string, budget int, cookie string, authuser int, proxyURL string, withTools ...bool) (
+	string, []fileRef, bool, error) {
+	return prepareContextFileFromMessages(prompt, latest, nil, nil, nil, budget, cookie, authuser, proxyURL, withTools...)
+}
+
+// prepareContextFileFromMessages 在 prompt 超长时将其转为附件 message.txt。
+// 若提供了原始 messages，则渲染为极简零转义异构归档（<<<...>>> + CALL），
+// 并精确剔除已内联进网页正文的尾部输入，做到零重复、零剧本模板、100% 保留完整历史。
+func prepareContextFileFromMessages(prompt, latest string,
+	messages []map[string]interface{}, tools []map[string]interface{}, toolChoice interface{},
+	budget int, cookie string, authuser int, proxyURL string, withTools ...bool) (
 	string, []fileRef, bool, error) {
 	if budget <= 0 || len(prompt) <= budget {
 		return prompt, nil, false, nil
@@ -155,8 +247,29 @@ func prepareContextFile(prompt, latest string, budget int, cookie string, authus
 		return prompt, nil, false, nil // 匿名：引用会被回 1100，转了也没用
 	}
 	includeTools := len(withTools) > 0 && withTools[0]
+	var cutIdx int
+	if len(messages) > 0 {
+		if computedLatest, idx := splitLatestTailForContextFile(messages, budget); computedLatest != "" {
+			latest = computedLatest
+			cutIdx = idx
+		} else {
+			cutIdx = len(messages)
+		}
+	}
 	inlinePrompt, inlinedTools, inlinedLatest := buildContextFilePrompt(latest, budget, includeTools)
-	fileBody := trimDuplicatedTailForContextFile(prompt, latest, inlinedTools, inlinedLatest)
+	var fileBody string
+	if len(messages) > 0 {
+		archiveMsgs := messages
+		if inlinedLatest && cutIdx > 0 && cutIdx <= len(messages) {
+			archiveMsgs = messages[:cutIdx]
+		}
+		fileBody = buildArchiveForMessages(archiveMsgs, tools, toolChoice, 0)
+		if !inlinedTools && includeTools {
+			fileBody = fileBody + "\n\n" + toolFormatReminder
+		}
+	} else {
+		fileBody = trimDuplicatedTailForContextFile(prompt, latest, inlinedTools, inlinedLatest)
+	}
 	ref, err := uploadBytes(cookie, authuser, proxyURL, []byte(fileBody), contextFileName)
 	if err != nil {
 		return prompt, nil, false, fmt.Errorf("超长对话转附件失败: %w", err)

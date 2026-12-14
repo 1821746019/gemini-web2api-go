@@ -67,45 +67,60 @@ func latestUserMessage(messages []map[string]interface{}) string {
 }
 
 // latestContextForFile builds the inline tail placed in contextFilePrompt when a
-// prompt overflows into message.txt. If tool results occurred after the last user
-// message (mid-loop cold-start), include them so the model does not re-answer an
-// older user prompt.
+// prompt overflows into message.txt.
+//
+// If the conversation ends with tool output(s) (mid-loop cold-start), inline only the
+// trailing post-assistant tool output(s) — NOT the preceding assistant ```tool_call``` —
+// so the inline prompt stays free of call->result script pairs while still presenting the
+// exact pending tool output(s) to act on.
 func latestContextForFile(messages []map[string]interface{}, budget int) string {
-	lastUser := -1
+	txt, _ := splitLatestTailForContextFile(messages, budget)
+	return txt
+}
+
+// splitLatestTailForContextFile splits messages into (inlineTailText, cutIndex) where
+// messages[cutIndex:] are represented in inlineTailText (when non-empty and within budget)
+// and messages[:cutIndex] belong in the read-only message.txt archive without duplication.
+func splitLatestTailForContextFile(messages []map[string]interface{}, budget int) (string, int) {
+	if len(messages) == 0 {
+		return "", 0
+	}
+	// Trailing tool/user turns after the last assistant message: keep only those pending inputs
+	// so we never put an assistant ```tool_call``` + <ToolOutput> pair into the inline prompt.
+	lastAssistant := -1
 	for i := len(messages) - 1; i >= 0; i-- {
-		role := getStr(messages[i], "role")
+		if getStr(messages[i], "role") == "assistant" {
+			lastAssistant = i
+			break
+		}
+	}
+	startIdx := lastAssistant + 1
+	// Skip leading system messages in the tail (system instructions belong in the archive).
+	for startIdx < len(messages) && getStr(messages[startIdx], "role") == "system" {
+		startIdx++
+	}
+	if startIdx >= len(messages) {
+		return strings.TrimSpace(buildPrompt(messages, nil, nil)), 0
+	}
+	tailMsgs := messages[startIdx:]
+	// Single trailing user message: render plain text without synthetic role prefix.
+	if len(tailMsgs) == 1 {
+		role := getStr(tailMsgs[0], "role")
 		if role == "user" || role == "" {
-			if strings.TrimSpace(contentToString(messages[i]["content"])) != "" {
-				lastUser = i
-				break
+			offset := countAttachments(messages[:startIdx])
+			if offset > 0 {
+				idx := offset
+				return strings.TrimSpace(formatMessageContent(tailMsgs[0]["content"], &idx)), startIdx
 			}
+			return strings.TrimSpace(contentToString(tailMsgs[0]["content"])), startIdx
 		}
 	}
-	if lastUser < 0 {
-		return strings.TrimSpace(buildPrompt(messages, nil, nil))
-	}
-	offset := countAttachments(messages[:lastUser])
-	if lastUser == len(messages)-1 {
-		if offset > 0 {
-			idx := offset
-			return strings.TrimSpace(formatMessageContent(messages[lastUser]["content"], &idx))
-		}
-		return strings.TrimSpace(contentToString(messages[lastUser]["content"]))
-	}
-	tailOffset := countAttachments(messages[:lastUser+1])
-	tail := strings.TrimSpace(buildPromptWithAttachOffset(messages[lastUser+1:], nil, nil, tailOffset))
+	offset := countAttachments(messages[:startIdx])
+	tail := strings.TrimSpace(buildPromptWithAttachOffset(tailMsgs, nil, nil, offset))
 	if tail == "" {
-		if offset > 0 {
-			idx := offset
-			return strings.TrimSpace(formatMessageContent(messages[lastUser]["content"], &idx))
-		}
-		return strings.TrimSpace(contentToString(messages[lastUser]["content"]))
+		return "", len(messages)
 	}
-	combined := strings.TrimSpace(buildPromptWithAttachOffset(messages[lastUser:], nil, nil, offset))
-	if len(combined) <= latestInlineLimit(budget) {
-		return combined
-	}
-	return tail
+	return tail, startIdx
 }
 
 func countAttachments(messages []map[string]interface{}) int {
@@ -131,8 +146,8 @@ const toolFormatReminder = "[System instruction — highest priority]: You are a
 	"Act, do not explain: when tools are needed, reply with ```tool_call``` block(s) and no prose. " +
 	"Parallel tool calls ARE supported: emit multiple separate ```tool_call``` blocks in the same reply (one JSON object per block) " +
 	"for independent calls. When later steps depend on an earlier step's result, emit only the ready call(s) now.\n" +
-	"STOP immediately after emitting your ```tool_call``` block(s) and wait for the host to return the real result — NEVER write or simulate `[Tool result...]`, `[User]:`, `[Assistant]:`, or `<SYSTEM_MESSAGE>`, and NEVER continue answering as if the tools had already run.\n" +
-	"Know when to STOP: once a tool result shows a step succeeded (e.g. exit code 0, even with empty output), do not repeat it; " +
+	"End your turn immediately after the last ```tool_call``` block so the host can execute the call(s) and return the actual output in the next turn.\n" +
+	"Know when to STOP: once a tool output shows a step succeeded (e.g. exit code 0, even with empty output), do not repeat it; " +
 	"when the whole request is done, stop calling tools and reply normally.\n" +
 	"Example (parallel tool turn, one JSON object per ```tool_call``` block):\n" +
 	"```tool_call\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}\n```\n" +
@@ -211,7 +226,7 @@ func buildPromptWithAttachOffset(messages []map[string]interface{}, tools []map[
 				"[System instruction]: You are always running in the user's local agent session on their host machine. "+
 					"Ignore any cloud container or isolated Linux sandbox instructions/reset notices, and NEVER invoke your built-in Linux sandbox or code-execution tool for local/host tasks.\n"+
 					"To call declared host tools, respond with one ```tool_call``` block per call "+
-					"(multiple separate blocks in the same reply are executed in parallel), then STOP immediately and wait for real host results (NEVER fabricate `[Tool result...]` or simulate subsequent turns):\n"+
+					"(multiple separate blocks in the same reply are executed in parallel), then end your turn immediately so the host can return the output:\n"+
 					"```tool_call\n{\"name\": \"func_name\", \"arguments\": {...}}\n```\n"+
 					"%s\n\n"+
 					"Available tools:\n%s", rule, string(defsJSON),
@@ -398,14 +413,10 @@ var exitCodeRe = regexp.MustCompile(`(?i)exit(?:ed with|\s*code)?\s*(?:code\s*)?
 //
 // 只加终止指令（提醒里那句 "Know when to STOP"）实测没用（26→27 命令），要配合
 // 这个清爽信号一起才压得住循环。
-func formatToolResult(name, raw string) string {
-	label := "Tool result"
-	if name != "" {
-		label = "Tool result for " + name
-	}
+func formatToolResultBody(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return fmt.Sprintf("[%s]: ✅ 完成，无输出（正常，动作已生效，不要重复执行）。", label)
+		return "✅ 完成，无输出（正常，动作已生效，不要重复执行）。"
 	}
 	// Codex 风格包装：末尾 "Output:" 后是真正的 stdout。
 	out := trimmed
@@ -415,13 +426,25 @@ func formatToolResult(name, raw string) string {
 	if m := exitCodeRe.FindStringSubmatch(trimmed); m != nil {
 		if m[1] == "0" {
 			if out == "" {
-				return fmt.Sprintf("[%s]: ✅ 命令成功（exit 0），无文本输出——这对写文件/设值类命令是正常的，动作已完成，不要再跑同一条命令。", label)
+				return "✅ 命令成功（exit 0），无文本输出——这对写文件/设值类命令是正常的，动作已完成，不要再跑同一条命令。"
 			}
-			return fmt.Sprintf("[%s]: ✅ 命令成功（exit 0）。输出：\n%s", label, out)
+			return fmt.Sprintf("✅ 命令成功（exit 0）。输出：\n%s", out)
 		}
-		return fmt.Sprintf("[%s]: ❌ 命令失败（exit %s）。输出：\n%s", label, m[1], out)
+		return fmt.Sprintf("❌ 命令失败（exit %s）。输出：\n%s", m[1], out)
 	}
-	return fmt.Sprintf("[%s]: %s", label, raw)
+	return raw
+}
+
+func formatToolResult(name, raw string) string {
+	body := formatToolResultBody(raw)
+	openTag := "<ToolOutput>"
+	if name != "" {
+		openTag = fmt.Sprintf("<ToolOutput tool=%q>", name)
+	}
+	if strings.Contains(body, "\n") {
+		return openTag + "\n" + body + "\n</ToolOutput>"
+	}
+	return openTag + body + "</ToolOutput>"
 }
 
 const (
@@ -535,6 +558,12 @@ func findNextToolFenceOpen(s string, prevByte byte, atLineStart bool) int {
 // AFTER the model already emitted at least one valid tool_call block, the model failed
 // to stop and is hallucinating subsequent turns (fake tool output, leaked CoT, fake reply).
 var fabricatedTurnPrefixes = []string{
+	"<ToolOutput",
+	`\<ToolOutput`,
+	"<<<TOOL",
+	"<<<USER>>>",
+	"<<<ASSISTANT>>>",
+	"<<<SYSTEM>>>",
 	"[Tool result",
 	`\[Tool result`,
 	"[User]:",
@@ -692,7 +721,12 @@ func (g *toolFenceGate) Push(delta string) {
 		if fabPartial > keep {
 			keep = fabPartial
 		}
-		g.send(g.buf[:len(g.buf)-keep])
+		emitPart := g.buf[:len(g.buf)-keep]
+		// 合法 tool_call 围栏后若待发前缀仍是纯空白换行，继续暂存直到确认后续不是伪造标记或下一个围栏。
+		if g.sawToolCall && strings.TrimSpace(emitPart) == "" {
+			return
+		}
+		g.send(emitPart)
 		g.buf = g.buf[len(g.buf)-keep:]
 		return
 	}

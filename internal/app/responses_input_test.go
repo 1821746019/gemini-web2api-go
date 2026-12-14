@@ -53,7 +53,7 @@ func TestResponsesInputStandaloneFunctionCalls(t *testing.T) {
 		}
 	}
 	prompt, _ := messagesToPrompt(messages, nil, nil)
-	for _, want := range []string{"[System instruction]: be brief", "Checking.", `"name": "weather"`, `"city":"Paris"`, `"city":"Rome"`, "[Tool result for weather]: Rome is sunny", "[Tool result for weather]: Paris is cloudy"} {
+	for _, want := range []string{"[System instruction]: be brief", "Checking.", `"name": "weather"`, `"city":"Paris"`, `"city":"Rome"`, `<ToolOutput tool="weather">Rome is sunny</ToolOutput>`, `<ToolOutput tool="weather">Paris is cloudy</ToolOutput>`} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("cold-start prompt lost %q: %s", want, prompt)
 		}
@@ -194,7 +194,7 @@ func TestResponsesHandlerToolReplayContinuesConversation(t *testing.T) {
 	if getStr(second, "status") != "completed" || !reflect.DeepEqual(turns, []int{0, 1}) {
 		t.Fatalf("tool replay must continue upstream turn 1, turns=%v response=%#v", turns, second)
 	}
-	for _, want := range []string{"[Tool result for read_file]: result-one", "[Tool result for read_file]: result-two", "synthetic-time-context"} {
+	for _, want := range []string{`<ToolOutput tool="read_file">result-one</ToolOutput>`, `<ToolOutput tool="read_file">result-two</ToolOutput>`, "synthetic-time-context"} {
 		if !strings.Contains(prompts[1], want) {
 			t.Errorf("continuation dropped %q: %s", want, prompts[1])
 		}

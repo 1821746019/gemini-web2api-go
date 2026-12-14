@@ -269,7 +269,7 @@ func TestCallGeminiConvSendsAllNewToolAndUserMessages(t *testing.T) {
 	if len(turns) != 2 || turns[0] != 0 || turns[1] != 1 {
 		t.Fatalf("expected same upstream conversation, turns=%v", turns)
 	}
-	for _, want := range []string{"result-one", "result-two", "time-context-message", "continue-now", "[Tool result for read_file]"} {
+	for _, want := range []string{"result-one", "result-two", "time-context-message", "continue-now", `<ToolOutput tool="read_file">`} {
 		if !strings.Contains(prompts[1], want) {
 			t.Errorf("continuation dropped %q: %s", want, prompts[1])
 		}
@@ -779,8 +779,21 @@ func TestStreamGenerateConvColdStartConvertsOversizedPromptToContextFile(t *test
 	if text != "done" || sentFileRefs != 1 || uploaded == "" {
 		t.Fatalf("expected message.txt upload on oversized cold-start, text=%q refs=%d uploadedLen=%d", text, sentFileRefs, len(uploaded))
 	}
-	if !strings.Contains(sentPrompt, "tool-output-xyz") || !strings.Contains(sentPrompt, "[System instruction — highest priority]") {
+	if !strings.Contains(sentPrompt, `<ToolOutput tool="read_file">tool-output-xyz</ToolOutput>`) || !strings.Contains(sentPrompt, "[System instruction — highest priority]") {
 		t.Fatalf("inline contextFilePrompt must retain latest tool context and tool_call reminder, got %q", sentPrompt)
+	}
+	if strings.Contains(sentPrompt, `"a.go"`) {
+		t.Fatalf("inline contextFilePrompt must not embed prior assistant tool_call for a.go, got %q", sentPrompt)
+	}
+	if !strings.Contains(uploaded, "<<<SYSTEM>>>") || !strings.Contains(uploaded, "<<<TOOLS>>>") ||
+		!strings.Contains(uploaded, "<<<ASSISTANT>>>\nCALL read_file ") {
+		t.Fatalf("uploaded message.txt must use heterogeneous <<<...>>> archive format, got %q", uploaded)
+	}
+	if strings.Contains(uploaded, "```tool_call") || strings.Contains(uploaded, "[Tool result") || strings.Contains(uploaded, "[Assistant]:") {
+		t.Fatalf("uploaded message.txt must not contain script-style delimiters or tool_call fences, got %q", uploaded)
+	}
+	if strings.Contains(uploaded, "tool-output-xyz") {
+		t.Fatalf("uploaded message.txt must not duplicate inlined trailing tool output, got %q", uploaded)
 	}
 }
 
@@ -1044,9 +1057,19 @@ func TestLatestContextForFilePreservesAttachmentNumbers(t *testing.T) {
 		{"role": "assistant", "tool_calls": []interface{}{conversationTestCall("c1", "read_file", `{"path":"a.go"}`)}},
 		{"role": "tool", "name": "read_file", "tool_call_id": "c1", "content": "ok"},
 	}
-	got := latestContextForFile(msgs, 32000)
-	if !strings.Contains(got, "[Attached image #2: image2.jpg]") || strings.Contains(got, "[Attached image #1:") {
-		t.Fatalf("latestContextForFile must preserve attachment index #2, got %q", got)
+	// 1. Mid-loop cold-start: inline tail contains only the pending <ToolOutput>, while the archive preserves #2.
+	gotToolTail := latestContextForFile(msgs, 32000)
+	if gotToolTail != `<ToolOutput tool="read_file">ok</ToolOutput>` {
+		t.Fatalf("mid-loop latestContextForFile should inline only trailing <ToolOutput>, got %q", gotToolTail)
+	}
+	archive := buildArchiveForMessages(msgs[:4], nil, nil, 0)
+	if !strings.Contains(archive, "[Attached image #2: image2.jpg]") {
+		t.Fatalf("archive must preserve attachment index #2, got %q", archive)
+	}
+	// 2. Trailing user message with image #2: inline tail itself preserves attachment index #2.
+	gotUserTail := latestContextForFile(msgs[:3], 32000)
+	if !strings.Contains(gotUserTail, "[Attached image #2: image2.jpg]") || strings.Contains(gotUserTail, "[Attached image #1:") {
+		t.Fatalf("trailing user latestContextForFile must preserve attachment index #2, got %q", gotUserTail)
 	}
 }
 
@@ -2350,8 +2373,20 @@ func TestCallGeminiConvEarlyCutsFabricatedPostToolTurnAndProtectsCache(t *testin
 	if err != nil {
 		t.Fatalf("expected early-cut fabricated turn to succeed cleanly, got %v", err)
 	}
-	if !strings.Contains(sawPrompt, "After ```tool_call```, STOP immediately") {
-		t.Fatalf("tool continuation prompt should include convToolContinueReminder, got %q", sawPrompt)
+	if strings.Contains(sawPrompt, "[Tool result") || strings.Contains(sawPrompt, "never simulate") {
+		t.Fatalf("tool continuation prompt must not contain negative priming literals, got %q", sawPrompt)
+	}
+	var outerFReq []interface{}
+	if err := json.Unmarshal([]byte(sawPrompt), &outerFReq); err != nil || len(outerFReq) < 2 {
+		t.Fatalf("failed to decode outer f.req: %v (%q)", err, sawPrompt)
+	}
+	var innerFReq []interface{}
+	if err := json.Unmarshal([]byte(outerFReq[1].(string)), &innerFReq); err != nil || len(innerFReq) == 0 {
+		t.Fatalf("failed to decode inner f.req: %v", err)
+	}
+	sentContPrompt := innerFReq[0].([]interface{})[0].(string)
+	if !strings.Contains(sentContPrompt, `<ToolOutput tool="read_file">real output</ToolOutput>`) {
+		t.Fatalf("tool continuation prompt should use <ToolOutput>, got %q", sentContPrompt)
 	}
 	if res == nil || !res.FabricatedTurnCut {
 		t.Fatalf("expected FabricatedTurnCut=true, got %+v", res)
@@ -2400,8 +2435,11 @@ func TestCallGeminiConvEarlyCutsFabricatedPostToolTurnAndProtectsCache(t *testin
 	if _, _, _, err := callGeminiConv(h1, mc, tools, "auto", nil, nil, conversationOptions{requestScope: "thread-normal"}); err != nil {
 		t.Fatalf("normal Turn 1 failed: %v", err)
 	}
-	if strings.Contains(sawPrompt, convToolContinueReminder) {
-		t.Fatalf("normal Turn 1 without message.txt must not append convToolContinueReminder, got %q", sawPrompt)
+	if strings.Contains(sawPrompt, "[Tool result") || strings.Contains(sawPrompt, "never simulate") {
+		t.Fatalf("normal Turn 1 must not contain negative priming literals, got %q", sawPrompt)
+	}
+	if strings.Contains(toolFormatReminder, "[Tool result") || strings.Contains(toolFormatReminder, "<SYSTEM_MESSAGE>") {
+		t.Fatalf("toolFormatReminder must not contain negative literal priming list: %q", toolFormatReminder)
 	}
 }
 
