@@ -131,6 +131,21 @@ func Run() {
 			writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 		}
 	}))
+	// Anthropic Messages API（/v1/messages 与 /v1/messages/count_tokens），适配 Claude Code / Hermes anthropic_messages 等客户端。
+	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions {
+			handleOptions(w, r)
+			return
+		}
+		requireAnthropicAPIKey(handleAnthropicMessages)(w, r)
+	})
+	mux.HandleFunc("/v1/messages/count_tokens", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions {
+			handleOptions(w, r)
+			return
+		}
+		requireAnthropicAPIKey(handleAnthropicCountTokens)(w, r)
+	})
 	// /v1/videos —— OpenAI(Sora) 形状的异步视频生成。POST 建任务，GET 轮询，GET .../content 下 MP4。
 	mux.HandleFunc("/v1/videos", requireAPIKey(handleCreateVideo))
 	mux.HandleFunc("/v1/videos/", requireAPIKey(handleVideoItem))

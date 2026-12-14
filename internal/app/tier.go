@@ -94,7 +94,13 @@ func accountQuotaReset(accountID int64) (time.Time, bool) {
 	if a == nil || a.Cookie == "" {
 		return time.Time{}, false
 	}
-	proxyURL := proxyURLByID(a.ProxyID)
+	picked, ok, slotErr := acquireSlot(a.ProxyID)
+	if !ok {
+		logf("[strict_model] 账号 #%d 查用量拿不到出口: %v", accountID, slotErr)
+		return time.Time{}, false
+	}
+	defer releaseSlot(picked.ID)
+	proxyURL := picked.URL
 	xsrf, err := getXSRF(a.Cookie, a.AuthUser, proxyURL)
 	if err != nil || xsrf == "" {
 		logf("[strict_model] 账号 #%d 查用量拿不到 XSRF: %v", accountID, err)

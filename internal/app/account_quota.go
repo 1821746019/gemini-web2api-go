@@ -59,10 +59,16 @@ const (
 	quotaExhaustedUsedCutoff = 0.99
 )
 
+type quotaInflightCall struct {
+	done chan struct{}
+	snap *AccountQuotaSnapshot
+	err  error
+}
+
 var (
 	accountQuotaMu       sync.RWMutex
 	accountQuotaCache    = map[int64]*AccountQuotaSnapshot{}
-	accountQuotaInflight = map[int64]bool{}
+	accountQuotaInflight = map[int64]*quotaInflightCall{}
 	// fetchAccountQuotaFn 供单测替换，避免触发外网请求。
 	fetchAccountQuotaFn = fetchAccountQuotaFromUpstream
 )
@@ -238,9 +244,9 @@ func getAccountQuotaSnapshot(accountID int64) *AccountQuotaSnapshot {
 		return nil
 	}
 	accountQuotaMu.RLock()
-	snap := accountQuotaCache[accountID]
+	cp := cloneQuotaSnapshot(accountQuotaCache[accountID])
 	accountQuotaMu.RUnlock()
-	return cloneQuotaSnapshot(snap)
+	return cp
 }
 
 func setAccountQuotaSnapshot(snap *AccountQuotaSnapshot) {
@@ -265,7 +271,7 @@ func deleteAccountQuotaSnapshot(accountID int64) {
 func clearAccountQuotaCache() {
 	accountQuotaMu.Lock()
 	accountQuotaCache = map[int64]*AccountQuotaSnapshot{}
-	accountQuotaInflight = map[int64]bool{}
+	accountQuotaInflight = map[int64]*quotaInflightCall{}
 	accountQuotaMu.Unlock()
 }
 
@@ -307,12 +313,18 @@ func accountHasSufficientQuota(accountID int64, minPct int) bool {
 }
 
 // fetchAccountQuotaFromUpstream 向 Google jSf9Qc 拉取指定账号的最新额度快照并写入缓存。
+// 通过 acquireSlot 解析出口，严格遵守代理池与 fallback_direct=false（绝不静默直连暴露本机 IP）。
 func fetchAccountQuotaFromUpstream(accountID int64) (*AccountQuotaSnapshot, error) {
 	a := accountByID(accountID)
 	if a == nil || a.Cookie == "" {
 		return nil, fmt.Errorf("account #%d not found", accountID)
 	}
-	proxyURL := proxyURLByID(a.ProxyID)
+	picked, ok, slotErr := acquireSlot(a.ProxyID)
+	if !ok {
+		return nil, fmt.Errorf("acquireSlot: %w", slotErr)
+	}
+	defer releaseSlot(picked.ID)
+	proxyURL := picked.URL
 	xsrf, err := getXSRF(a.Cookie, a.AuthUser, proxyURL)
 	if err != nil || xsrf == "" {
 		return nil, fmt.Errorf("getXSRF: %w", err)
@@ -335,7 +347,8 @@ func fetchAccountQuotaFromUpstream(accountID int64) (*AccountQuotaSnapshot, erro
 	return snap, nil
 }
 
-// refreshAccountQuota 刷新单个账号的额度缓存；force=false 时遵守最小拉取防抖间隔。
+// refreshAccountQuota 刷新单个账号的额度缓存；force=false 时遵守最小拉取防抖间隔，
+// force=true 遇并发 in-flight 时等待该次请求完成并返回最新结果（singleflight）。
 func refreshAccountQuota(accountID int64, force bool) (*AccountQuotaSnapshot, error) {
 	if accountID <= 0 {
 		return nil, fmt.Errorf("invalid account id")
@@ -348,22 +361,32 @@ func refreshAccountQuota(accountID int64, force bool) (*AccountQuotaSnapshot, er
 		accountQuotaMu.Unlock()
 		return cp, nil
 	}
-	if accountQuotaInflight[accountID] {
-		cp := cloneQuotaSnapshot(existing)
+	if call, busy := accountQuotaInflight[accountID]; busy {
+		if !force {
+			cp := cloneQuotaSnapshot(existing)
+			accountQuotaMu.Unlock()
+			return cp, nil
+		}
 		accountQuotaMu.Unlock()
-		return cp, nil
+		<-call.done
+		return cloneQuotaSnapshot(call.snap), call.err
 	}
-	accountQuotaInflight[accountID] = true
+	call := &quotaInflightCall{done: make(chan struct{})}
+	accountQuotaInflight[accountID] = call
 	accountQuotaMu.Unlock()
 
 	defer func() {
 		accountQuotaMu.Lock()
-		delete(accountQuotaInflight, accountID)
+		if accountQuotaInflight[accountID] == call {
+			delete(accountQuotaInflight, accountID)
+		}
 		accountQuotaMu.Unlock()
+		close(call.done)
 	}()
 
 	snap, err := fetchAccountQuotaFn(accountID)
 	if err != nil {
+		call.err = err
 		accountQuotaMu.Lock()
 		if cur := accountQuotaCache[accountID]; cur != nil {
 			cur.LastError = truncate(err.Error(), 160)
@@ -378,6 +401,7 @@ func refreshAccountQuota(accountID int64, force bool) (*AccountQuotaSnapshot, er
 		return nil, err
 	}
 	setAccountQuotaSnapshot(snap)
+	call.snap = cloneQuotaSnapshot(snap)
 	return cloneQuotaSnapshot(snap), nil
 }
 

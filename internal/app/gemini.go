@@ -460,8 +460,9 @@ func releaseSlot(proxyID int64) {
 // 所以帧尾还没稳定的 URL / 自动链接先扣住不发（trimUnstableTrailingLink），等后面的
 // 字符到了再发；回复真以 URL 结尾的，由收尾的 remainingOf 补发。
 type deltaTracker struct {
-	emitted  string
-	diverged bool // 已记过一次前缀失配，避免每帧刷日志
+	emitted   string
+	diverged  bool // 已记过一次前缀失配，避免每帧刷日志
+	reasoning bool // true 时使用 cleanGeminiReasoning 折叠相邻重复思考段落
 }
 
 var (
@@ -488,7 +489,12 @@ func trimUnstableTrailingLink(s string) string {
 // 严格前缀失配时，通过已发文本的末尾锚点在新帧中重新对齐续发点，既不重复发送已发内容，
 // 也不丢弃后续正文；只有在无法安全对齐时才跳过并记日志。
 func (d *deltaTracker) Push(fullText string) string {
-	safe := trimUnstableTrailingLink(cleanGeminiText(fullText))
+	var safe string
+	if d.reasoning {
+		safe = cleanGeminiReasoning(fullText)
+	} else {
+		safe = trimUnstableTrailingLink(cleanGeminiText(fullText))
+	}
 	if safe == d.emitted {
 		return ""
 	}
@@ -656,6 +662,61 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 	return streamGenerateWithFilesCtx(context.Background(), prompt, latest, mc, pending, onDelta, onReasoning)
 }
 
+// emptyContentFrameError 表示上游返回 HTTP 200 但无任何内容帧（常见为 215B BardErrorInfo 拒绝帧）。
+type emptyContentFrameError struct {
+	AccountID int64
+	RawLen    int
+	Code      string
+	Turn      int
+}
+
+func (e *emptyContentFrameError) Error() string {
+	codePart := ""
+	if e.Code != "" {
+		codePart = ", code=" + e.Code
+	}
+	if e.Turn > 0 {
+		return fmt.Sprintf("续接无内容帧（会话可能已失效，raw %d 字节%s）", e.RawLen, codePart)
+	}
+	return fmt.Sprintf("upstream returned no content frame (raw %d bytes%s)", e.RawLen, codePart)
+}
+
+var (
+	bardErrorInfoCodeRe = regexp.MustCompile(`BardErrorInfo"\s*,\s*\[(\d+)`)
+	multiBlankLineRe    = regexp.MustCompile(`\n{2,}`)
+)
+
+func extractBardErrorCode(raw string) string {
+	if m := bardErrorInfoCodeRe.FindStringSubmatch(raw); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+// cleanGeminiReasoning 清洗思考链文本，并折叠 Gemini 4 Neon 在流式正文期间
+// 反复追加的相邻重复思考段落（如 "\n\n\n\nAssessing ..." 重复数十次）。
+func cleanGeminiReasoning(text string) string {
+	cleaned := cleanGeminiText(text)
+	if cleaned == "" {
+		return ""
+	}
+	parts := multiBlankLineRe.Split(cleaned, -1)
+	if len(parts) <= 1 {
+		return cleaned
+	}
+	out := make([]string, 0, len(parts))
+	lastNorm := ""
+	for _, p := range parts {
+		norm := strings.TrimSpace(p)
+		if norm == "" || norm == lastNorm {
+			continue
+		}
+		lastNorm = norm
+		out = append(out, norm)
+	}
+	return strings.Join(out, "\n\n")
+}
+
 func streamGenerateWithFilesCtx(ctx context.Context, prompt, latest string, mc ModelConfig, pending []pendingUpload,
 	onDelta, onReasoning func(string)) (*StreamResult, error) {
 	if ctx == nil {
@@ -665,6 +726,7 @@ func streamGenerateWithFilesCtx(ctx context.Context, prompt, latest string, mc M
 	// 确认耗尽或仍降级时记冷却并排除，换下一个号重来。上限跟 XSRF 换号一样是 maxCookieTries。
 	exclude := map[int64]bool{}
 	sameAcctRetries := map[int64]int{}
+	passThroughRetried := map[int64]bool{}
 	retryAccountID := int64(0)
 	var res *StreamResult
 	var err error
@@ -672,8 +734,10 @@ func streamGenerateWithFilesCtx(ctx context.Context, prompt, latest string, mc M
 		sameLeft := 0
 		if mc.PinAccountID == 0 && effectiveStrictModelMode(rtCfg()) != strictModeOff {
 			if retryAccountID > 0 {
-				if left := maxSameAccountDowngradeRetries - sameAcctRetries[retryAccountID]; left > 0 {
-					sameLeft = left
+				if !isAccountCoolingForModel(retryAccountID, mc) {
+					if left := maxSameAccountDowngradeRetries - sameAcctRetries[retryAccountID]; left > 0 {
+						sameLeft = left
+					}
 				}
 			} else {
 				sameLeft = maxSameAccountDowngradeRetries
@@ -699,15 +763,39 @@ func streamGenerateWithFilesCtx(ctx context.Context, prompt, latest string, mc M
 		}
 		var mde *ModelDowngradedError
 		if mc.PinAccountID == 0 && (res == nil || (res.Emitted == "" && res.EmittedReasoning == "")) &&
-			errors.As(err, &mde) && mde.AccountID > 0 &&
-			sameAcctRetries[mde.AccountID] < maxSameAccountDowngradeRetries &&
-			!accountQuotaKnownExhausted(mde.AccountID) {
-			sameAcctRetries[mde.AccountID]++
-			retryAccountID = mde.AccountID
-			refreshAccountQuotaAsync(mde.AccountID, true)
-			logf("[strict_model] 账号 #%d 新会话在 %s 上被降级成 %s，先同号重试 (%d/%d)",
-				mde.AccountID, mc.Upstream, mde.Reported, sameAcctRetries[mde.AccountID], maxSameAccountDowngradeRetries)
-			continue
+			errors.As(err, &mde) && mde.AccountID > 0 {
+			if sameAcctRetries[mde.AccountID] < maxSameAccountDowngradeRetries &&
+				!accountQuotaKnownExhausted(mde.AccountID) &&
+				!isAccountCoolingForModel(mde.AccountID, mc) {
+				sameAcctRetries[mde.AccountID]++
+				retryAccountID = mde.AccountID
+				refreshAccountQuotaAsync(mde.AccountID, true)
+				logf("[strict_model] 账号 #%d 新会话在 %s 上被降级成 %s，先同号重试 (%d/%d)",
+					mde.AccountID, mc.Upstream, mde.Reported, sameAcctRetries[mde.AccountID], maxSameAccountDowngradeRetries)
+				continue
+			}
+			if effectiveStrictModelMode(rtCfg()) == strictModeAuto &&
+				!passThroughRetried[mde.AccountID] &&
+				!hasSufficientAlternateAccount(mc, mde.AccountID, exclude) {
+				passThroughRetried[mde.AccountID] = true
+				sameAcctRetries[mde.AccountID] = maxSameAccountDowngradeRetries
+				retryAccountID = mde.AccountID
+				continue
+			}
+		}
+		var ece *emptyContentFrameError
+		if mc.PinAccountID == 0 && (res == nil || (res.Emitted == "" && res.EmittedReasoning == "")) &&
+			errors.As(err, &ece) && ece.AccountID > 0 {
+			nextExclude := map[int64]bool{ece.AccountID: true}
+			for id := range exclude {
+				nextExclude[id] = true
+			}
+			if hasEnabledAccountExcept(nextExclude) {
+				exclude[ece.AccountID] = true
+				logf("[cookie] 账号 #%d 收到空内容帧（%v），排除本轮并切换其他账号重试", ece.AccountID, ece)
+				acctTries++
+				continue
+			}
 		}
 		if !retryOnAnotherAccount(res, err, mc, exclude) {
 			return res, err
@@ -756,6 +844,7 @@ func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, 
 		if retryAccountID > 0 {
 			if cand := accountByID(retryAccountID); cand != nil && cand.Status == "enabled" && !exclude[cand.ID] {
 				acct = cand
+				skip = modelSkipAccounts(mc, exclude, acct.ID)
 			}
 		}
 		if acct == nil {
@@ -1043,10 +1132,14 @@ func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, 
 	t0 := time.Now()
 
 	tracker := &deltaTracker{}
-	rtracker := &deltaTracker{}
+	rtracker := &deltaTracker{reasoning: true}
 	var fabGate *toolFenceGate
 	var fabTracker *deltaTracker
-	strictCheck := strictLineCheckForRequest(mc, func() int64 { return cookieID }, false, exclude, sameRetriesLeft)
+	effectiveSameLeft := sameRetriesLeft
+	if effectiveSameLeft > 0 && cookieID > 0 && isAccountCoolingForModel(cookieID, mc) {
+		effectiveSameLeft = 0
+	}
+	strictCheck := strictLineCheckForRequest(mc, func() int64 { return cookieID }, false, exclude, effectiveSameLeft)
 	var lineCB func(string) error
 	if onDelta != nil || onReasoning != nil || strictCheck != nil || withTools {
 		lineCB = func(line string) error {
@@ -1255,7 +1348,11 @@ func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, 
 		// one extra video per attempt (burning daily quota). Once a conversation id
 		// exists, treat it as accepted and let fetchMediaArtifacts poll hNvQHb.
 		if !hasContentFrame(string(raw)) && !videoAccepted(mc.Tool, string(raw)) {
-			lastErr = fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(raw))
+			lastErr = &emptyContentFrameError{
+				AccountID: cookieID,
+				RawLen:    len(raw),
+				Code:      extractBardErrorCode(string(raw)),
+			}
 			if pickedOK {
 				// 记进代理健康度：1155 跟出口质量强相关（干净出口 60+ 次 0 发生，
 				// 脏出口一天约 9 次），连续踩中说明这个出口该歇了。
@@ -1265,7 +1362,7 @@ func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, 
 				break
 			}
 			if attempt < attempts-1 {
-				logf("retry %d/%d: 空响应（无内容帧，%d 字节）", attempt+1, attempts, len(raw))
+				logf("retry %d/%d: %v", attempt+1, attempts, lastErr)
 				if !sleepWithCtx(ctx, time.Duration(rtCfg().RetryDelaySec)*time.Second) {
 					lastErr = ctx.Err()
 					break
@@ -1693,7 +1790,7 @@ func extractReasoning(raw string) string {
 			best = r
 		}
 	}
-	return cleanGeminiText(best)
+	return cleanGeminiReasoning(best)
 }
 
 // textsInLine 从单个 wrb.fr 行里取出候选回复文本。

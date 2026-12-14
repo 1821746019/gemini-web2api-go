@@ -12,6 +12,7 @@ func setStrictModel(t *testing.T, on bool) {
 	t.Cleanup(func() { rtMu.Lock(); rtVal = old; rtMu.Unlock() })
 	rtMu.Lock()
 	rtVal.StrictModel = on
+	rtVal.StrictModelMode = ""
 	rtMu.Unlock()
 }
 

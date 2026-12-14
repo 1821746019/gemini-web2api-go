@@ -166,6 +166,7 @@ func initRuntimeConfig() {
 			}
 		}
 	}
+	normalizeStrictModelConfig(&base)
 	rtMu.Lock()
 	rtVal = base
 	rtMu.Unlock()

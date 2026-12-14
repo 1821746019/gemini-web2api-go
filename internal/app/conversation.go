@@ -413,6 +413,11 @@ func clearConvTransient(st *convState) {
 	st.reqCtx = nil
 	st.reqLatest = ""
 	st.reqHasTools = false
+	st.reqArchiveMsgs = nil
+	st.reqArchiveTools = nil
+	st.reqArchiveToolChoice = nil
+	st.reqExclude = nil
+	st.reqSameAcctRetriesLeft = 0
 	st.preUpstream = false
 	st.reqDeleted = false
 }
@@ -1113,7 +1118,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 		geminiBase(conv.authuser), currentBL(proxyURL), reqid)
 
 	tracker := &deltaTracker{}
-	rtracker := &deltaTracker{}
+	rtracker := &deltaTracker{reasoning: true}
 	var fabGate *toolFenceGate
 	var fabTracker *deltaTracker
 	strictCheck := strictLineCheckForRequest(mc, func() int64 { return conv.accountID }, conv.turn > 0, conv.reqExclude, conv.reqSameAcctRetriesLeft)
@@ -1232,7 +1237,12 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 		}
 		if err != nil || statusCode != 200 || !hasContentFrame(string(raw)) {
 			if err == nil && statusCode == 200 {
-				lastErr = fmt.Errorf("续接无内容帧（会话可能已失效，raw %d 字节）", len(raw))
+				lastErr = &emptyContentFrameError{
+					AccountID: conv.accountID,
+					RawLen:    len(raw),
+					Code:      extractBardErrorCode(string(raw)),
+					Turn:      conv.turn,
+				}
 			} else if err != nil {
 				lastErr = err
 			} else {
@@ -1254,8 +1264,9 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 				break
 			}
 			if attempt < attempts-1 {
-				if errors.Is(err, errUpstreamFailureReply) {
-					logf("retry %d/%d: %v", attempt+1, attempts, err)
+				var ece *emptyContentFrameError
+				if errors.Is(err, errUpstreamFailureReply) || errors.As(lastErr, &ece) {
+					logf("retry %d/%d: %v", attempt+1, attempts, lastErr)
 				}
 				if !sleepWithCtx(ctx, time.Duration(rtCfg().RetryDelaySec)*time.Second) {
 					lastErr = ctx.Err()
@@ -1494,9 +1505,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 			defer func() {
 				if rec := recover(); rec != nil {
 					logf("[conv] 后台 sidecar (%s) 执行 panic 已拦截: %v", sidecarKind, rec)
-					conv.reqCtx = nil
-					conv.reqLatest = ""
-					conv.reqHasTools = false
+					clearConvTransient(conv)
 					panicErr := fmt.Errorf("sidecar turn panic: %v", rec)
 					clientMu.Lock()
 					if clientGone {
@@ -1558,6 +1567,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		}
 	} else {
 		sameAcctRetries := map[int64]int{}
+		passThroughRetried := map[int64]bool{}
 		retryAccountID := int64(0)
 		for acctTries := 0; acctTries < maxCookieTries; {
 			if fresh {
@@ -1611,7 +1621,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 				return "", nil, nil, &attachmentInputError{errors.New("image input needs an available Google account cookie")}
 			}
 			sameLeft := 0
-			if fresh && conv != nil && conv.accountID > 0 && effectiveStrictModelMode(rtCfg()) != strictModeOff {
+			if fresh && conv != nil && conv.accountID > 0 && effectiveStrictModelMode(rtCfg()) != strictModeOff && !isAccountCoolingForModel(conv.accountID, mc) {
 				if left := maxSameAccountDowngradeRetries - sameAcctRetries[conv.accountID]; left > 0 {
 					sameLeft = left
 				}
@@ -1623,11 +1633,9 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 				conv.reqArchiveMsgs = messages
 				conv.reqArchiveTools = tools
 				conv.reqArchiveToolChoice = toolChoice
-			} else if prefixLen > 0 && prefixLen < len(messages) {
-				conv.reqArchiveMsgs = messages[prefixLen:]
-				conv.reqArchiveTools = nil
-				conv.reqArchiveToolChoice = nil
 			} else {
+				// 续接轮次可能拼入了 sysDiff / idleToolResumeReminder / sidecar 改写，
+				// 不直接用原始 delta 覆写 prompt，走 prompt 尾部裁剪保留全部控制信息。
 				conv.reqArchiveMsgs = nil
 				conv.reqArchiveTools = nil
 				conv.reqArchiveToolChoice = nil
@@ -1698,12 +1706,12 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 					}
 					logf("[conv] 续接账号 #%d 在 %s 上被降级成 %s，自动无感迁移到池内其他充足账号重建会话",
 						mde.AccountID, mc.Upstream, mde.Reported)
-					if conv != nil {
-						maybeAutoDeleteOrphanConv(conv)
-					}
 					releaseFlight()
 					releaseFlight = func() {}
 					flight = nil
+					if conv != nil {
+						maybeAutoDeleteOrphanConv(conv)
+					}
 					pending = fullPending
 					prompt, _ = messagesToPrompt(messages, tools, toolChoice)
 					latest = latestContextForFile(messages, rtCfg().MaxPromptBytes)
@@ -1718,20 +1726,99 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 			}
 			// 新会话在调度选中的号上遇到降级：若缓存未确认该号耗尽，先同号重试至多 2 次以过滤 Google 偶发抖动，
 			// 同时后台拉取 jSf9Qc；确认耗尽或重试仍降级后再冷却换号。
+			// 若 auto 模式下刚确认耗尽且全池已无充足备号，则不排除该号报 429，而是以 sameLeft=0 同号放行一次。
 			if fresh && (res == nil || (res.Emitted == "" && res.EmittedReasoning == "")) &&
 				(opt.ctx == nil || opt.ctx.Err() == nil) &&
-				errors.As(err, &mde) && mde.AccountID > 0 &&
-				sameAcctRetries[mde.AccountID] < maxSameAccountDowngradeRetries &&
-				!accountQuotaKnownExhausted(mde.AccountID) {
-				sameAcctRetries[mde.AccountID]++
-				retryAccountID = mde.AccountID
-				refreshAccountQuotaAsync(mde.AccountID, true)
-				if conv != nil {
-					maybeAutoDeleteOrphanConv(conv)
+				errors.As(err, &mde) && mde.AccountID > 0 {
+				if sameAcctRetries[mde.AccountID] < maxSameAccountDowngradeRetries &&
+					!accountQuotaKnownExhausted(mde.AccountID) &&
+					!isAccountCoolingForModel(mde.AccountID, mc) {
+					sameAcctRetries[mde.AccountID]++
+					retryAccountID = mde.AccountID
+					refreshAccountQuotaAsync(mde.AccountID, true)
+					if conv != nil {
+						maybeAutoDeleteOrphanConv(conv)
+					}
+					logf("[strict_model] 账号 #%d 新会话在 %s 上被降级成 %s，先同号重试 (%d/%d)",
+						mde.AccountID, mc.Upstream, mde.Reported, sameAcctRetries[mde.AccountID], maxSameAccountDowngradeRetries)
+					continue
 				}
-				logf("[strict_model] 账号 #%d 新会话在 %s 上被降级成 %s，先同号重试 (%d/%d)",
-					mde.AccountID, mc.Upstream, mde.Reported, sameAcctRetries[mde.AccountID], maxSameAccountDowngradeRetries)
-				continue
+				if effectiveStrictModelMode(rtCfg()) == strictModeAuto &&
+					!passThroughRetried[mde.AccountID] &&
+					!hasSufficientAlternateAccount(mc, mde.AccountID, exclude) {
+					passThroughRetried[mde.AccountID] = true
+					sameAcctRetries[mde.AccountID] = maxSameAccountDowngradeRetries
+					retryAccountID = mde.AccountID
+					if conv != nil {
+						maybeAutoDeleteOrphanConv(conv)
+					}
+					continue
+				}
+			}
+			var ece *emptyContentFrameError
+			// 上游返回空内容帧（如 215B BardErrorInfo 拒绝帧）且尚未吐出任何内容：
+			//   - 续接轮次：若池内有其它启用账号，排除原号并无感重建会话；单号池则重建新会话自愈失效 cid。
+			//   - 新会话：若池内有其它启用账号，立即排除该号并在同一请求内切号重试，避免连续 502。
+			if sidecarBaseKey == "" && mc.PinAccountID == 0 &&
+				(res == nil || (res.Emitted == "" && res.EmittedReasoning == "")) &&
+				(opt.ctx == nil || opt.ctx.Err() == nil) &&
+				errors.As(err, &ece) {
+				if !fresh {
+					nextExclude := map[int64]bool{}
+					for id := range exclude {
+						nextExclude[id] = true
+					}
+					switched := false
+					if ece.AccountID > 0 {
+						nextExclude[ece.AccountID] = true
+						if hasEnabledAccountExcept(nextExclude) {
+							exclude[ece.AccountID] = true
+							switched = true
+						}
+					}
+					fullPending, perr := collectImages(messages, "")
+					if perr != nil {
+						releaseFlight()
+						return "", nil, nil, &attachmentInputError{perr}
+					}
+					if switched {
+						logf("[conv] 续接账号 #%d 收到空内容帧（%v），自动切换健康账号重建会话", ece.AccountID, ece)
+					} else {
+						logf("[conv] 续接收到空内容帧（%v），重建新会话重发历史", ece)
+					}
+					releaseFlight()
+					releaseFlight = func() {}
+					flight = nil
+					if conv != nil {
+						maybeAutoDeleteOrphanConv(conv)
+					}
+					pending = fullPending
+					prompt, _ = messagesToPrompt(messages, tools, toolChoice)
+					latest = latestContextForFile(messages, rtCfg().MaxPromptBytes)
+					fresh = true
+					prefixLen = 0
+					parent = convState{}
+					conv = nil
+					retryAccountID = 0
+					acctTries++
+					continue
+				}
+				if ece.AccountID > 0 {
+					nextExclude := map[int64]bool{ece.AccountID: true}
+					for id := range exclude {
+						nextExclude[id] = true
+					}
+					if hasEnabledAccountExcept(nextExclude) {
+						exclude[ece.AccountID] = true
+						if conv != nil {
+							maybeAutoDeleteOrphanConv(conv)
+						}
+						logf("[conv] 账号 #%d 首轮收到空内容帧（%v），排除本轮并切换其他账号重试", ece.AccountID, ece)
+						retryAccountID = 0
+						acctTries++
+						continue
+					}
+				}
 			}
 			retryAccountID = 0
 			if !fresh || !retryOnAnotherAccount(res, err, mc, exclude) {

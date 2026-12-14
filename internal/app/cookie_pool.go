@@ -625,7 +625,10 @@ func selectBestAccountCandidate(cands []CookieAccount, now time.Time) CookieAcco
 		items = append(items, sc)
 	}
 
-	// 3. 在最佳分桶内找出最高有效 5h 剩余 credits / 比例，构建 15% 容差带第一梯队
+	// 3. 在最佳分桶内按单一明确标尺构建 15% 容差带第一梯队，避免跨账号混比 maxRem/maxRatio 导致空集塌缩：
+	//    - 若存在已知 full > 0 的账号，以有效剩余 credits (rem5h) 为单一主标尺，
+	//      容差带为 maxRem - it.rem5h <= maxFull * 15%（同档位等价于比例差 ≤15%，混档位优先大池子且 maxRem 账号必入梯队）；
+	//    - 若全部账号都缺 full 字段，回退以 ratio5h 为单一标尺（maxRatio - it.ratio5h <= 15%）。
 	var maxRem, maxFull, maxRatio float64
 	hasAny5h := false
 	for _, it := range items {
@@ -653,10 +656,11 @@ func selectBestAccountCandidate(cands []CookieAccount, now time.Time) CookieAcco
 			top = append(top, it.acct)
 			continue
 		}
-		pctDiff := maxRatio - it.ratio5h
-		remDiff := maxRem - it.rem5h
-		remBand := maxFull * quotaScheduleBandRatio
-		if pctDiff < quotaScheduleBandRatio && (maxFull <= 0 || remDiff < remBand) {
+		if maxFull > 0 {
+			if maxRem-it.rem5h <= maxFull*quotaScheduleBandRatio {
+				top = append(top, it.acct)
+			}
+		} else if maxRatio-it.ratio5h <= quotaScheduleBandRatio {
 			top = append(top, it.acct)
 		}
 	}

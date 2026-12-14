@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -552,5 +553,349 @@ func TestAdminCookieQuotaEndpointAndConfigModeCompat(t *testing.T) {
 	rc.StrictModelMode = "bogus"
 	if err := validateRuntimeConfig(rc); err == nil {
 		t.Fatal("invalid strict_model_mode should be rejected")
+	}
+}
+
+func TestMixedTierSchedulingNeverCollapsesToLowAccount(t *testing.T) {
+	resetQuotaAndDowngrades(t)
+	ultra := addTestAccount(t, "mix_ultra")
+	proFull := addTestAccount(t, "mix_pro_full")
+	proLow := addTestAccount(t, "mix_pro_low")
+	now := time.Now()
+	reset5h := now.Add(3 * time.Hour).Unix()
+	resetW := now.Add(72 * time.Hour).Unix()
+
+	// Ultra 50% (6000/12000), Pro 100% (2400/2400), Pro 1% (24/2400, oldest last_used_at).
+	// 旧实现把 maxRatio=1.0 与 maxRem=6000 交叉比较会导致所有号被过滤进而退化成选 oldest(1%)；
+	// 修复后统一以 credits 绝对余量为标尺，必须稳定选中 Ultra。
+	_, _ = getDB().Exec(`UPDATE accounts SET last_used_at=? WHERE id=?`, now.Unix(), ultra)
+	_, _ = getDB().Exec(`UPDATE accounts SET last_used_at=? WHERE id=?`, now.Add(-5*time.Minute).Unix(), proFull)
+	_, _ = getDB().Exec(`UPDATE accounts SET last_used_at=? WHERE id=?`, now.Add(-60*time.Minute).Unix(), proLow)
+	setAccountQuotaSnapshot(&AccountQuotaSnapshot{
+		AccountID: ultra, Tier: 6, FetchedAt: now.Unix(),
+		FiveHour: &QuotaBucket{Window: 1, Remaining: 6000, Full: 12000, UsedRatio: 0.50, ResetAt: reset5h},
+		Weekly:   &QuotaBucket{Window: 2, Remaining: 180000, Full: 241920, UsedRatio: 0.25, ResetAt: resetW},
+	})
+	setAccountQuotaSnapshot(&AccountQuotaSnapshot{
+		AccountID: proFull, Tier: 2, FetchedAt: now.Unix(),
+		FiveHour: &QuotaBucket{Window: 1, Remaining: 2400, Full: 2400, UsedRatio: 0.0, ResetAt: reset5h},
+		Weekly:   &QuotaBucket{Window: 2, Remaining: 48384, Full: 48384, UsedRatio: 0.0, ResetAt: resetW},
+	})
+	setAccountQuotaSnapshot(&AccountQuotaSnapshot{
+		AccountID: proLow, Tier: 2, FetchedAt: now.Unix(),
+		FiveHour: &QuotaBucket{Window: 1, Remaining: 24, Full: 2400, UsedRatio: 0.99, ResetAt: reset5h},
+		Weekly:   &QuotaBucket{Window: 2, Remaining: 40000, Full: 48384, UsedRatio: 0.17, ResetAt: resetW},
+	})
+
+	picked, ok := pickCookieAccount()
+	if !ok || picked.ID != ultra {
+		t.Fatalf("expected Ultra (%d), got %+v", ultra, picked)
+	}
+}
+
+func TestStrictModelOffModeHonoredEvenWhenLegacyBoolTrue(t *testing.T) {
+	rc := RuntimeConfig{StrictModel: true, StrictModelMode: strictModeOff}
+	if got := effectiveStrictModelMode(rc); got != strictModeOff {
+		t.Fatalf("explicit strict_model_mode=off must win over legacy bool, got %q", got)
+	}
+}
+
+func TestRefreshAccountQuotaForceSingleflightWaitsForInflight(t *testing.T) {
+	resetQuotaAndDowngrades(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls int32
+	fetchAccountQuotaFn = func(id int64) (*AccountQuotaSnapshot, error) {
+		atomic.AddInt32(&calls, 1)
+		close(started)
+		<-release
+		return &AccountQuotaSnapshot{
+			AccountID: id, Tier: 2, FetchedAt: time.Now().Unix(),
+			FiveHour: &QuotaBucket{Window: 1, Remaining: 1999, Full: 2400, UsedRatio: 0.16, ResetAt: time.Now().Add(2 * time.Hour).Unix()},
+		}, nil
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := refreshAccountQuota(77, false)
+		errCh <- err
+	}()
+	<-started
+
+	doneForce := make(chan *AccountQuotaSnapshot, 1)
+	go func() {
+		snap, err := refreshAccountQuota(77, true)
+		if err != nil {
+			t.Errorf("force singleflight returned error: %v", err)
+		}
+		doneForce <- snap
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("leader refresh failed: %v", err)
+	}
+	snap := <-doneForce
+	if snap == nil || snap.FiveHour == nil || snap.FiveHour.Remaining != 1999 {
+		t.Fatalf("force waiter should receive fresh singleflight snapshot, got %+v", snap)
+	}
+	if atomic.LoadInt32(&calls) != 1 {
+		t.Fatalf("expected single upstream call via singleflight, got %d", calls)
+	}
+}
+
+func TestFetchAccountQuotaRespectsFallbackDirectFalse(t *testing.T) {
+	resetQuotaAndDowngrades(t)
+	acctID := addTestAccount(t, "quota_proxy_guard")
+	withTestProxySlot(t, Proxy{
+		ID: 99900977, URL: "http://127.0.0.1:7899", Enabled: true,
+		FailCount: proxyFailThreshold, LastUsed: time.Now().Unix(),
+	}, nil)
+	if _, err := fetchAccountQuotaFromUpstream(acctID); err == nil || !strings.Contains(err.Error(), "acquireSlot") {
+		t.Fatalf("expected acquireSlot error when all proxies tripped and fallback_direct=false, got %v", err)
+	}
+}
+
+func TestAutoModeSkipsSameAccountRetriesWhenAccountAlreadyCooling(t *testing.T) {
+	resetQuotaAndDowngrades(t)
+	clearConvStore()
+	t.Cleanup(clearConvStore)
+	setStrictModelMode(t, strictModeAuto, 10)
+	rtMu.Lock()
+	rtVal.MultiTurn = true
+	rtVal.AutoDeleteConversation = false
+	rtMu.Unlock()
+
+	a1 := addTestAccount(t, "cool_a1")
+	a2 := addTestAccount(t, "cool_a2")
+	now := time.Now()
+	reset5h := now.Add(3 * time.Hour).Unix()
+	resetW := now.Add(72 * time.Hour).Unix()
+	setAccountQuotaSnapshot(&AccountQuotaSnapshot{
+		AccountID: a1, Tier: 2, FetchedAt: now.Unix(),
+		FiveHour: &QuotaBucket{Window: 1, Remaining: 2200, Full: 2400, UsedRatio: 0.08, ResetAt: reset5h},
+		Weekly:   &QuotaBucket{Window: 2, Remaining: 45000, Full: 48384, UsedRatio: 0.07, ResetAt: resetW},
+	})
+	setAccountQuotaSnapshot(&AccountQuotaSnapshot{
+		AccountID: a2, Tier: 2, FetchedAt: now.Unix(),
+		FiveHour: &QuotaBucket{Window: 1, Remaining: 1500, Full: 2400, UsedRatio: 0.37, ResetAt: reset5h},
+		Weekly:   &QuotaBucket{Window: 2, Remaining: 45000, Full: 48384, UsedRatio: 0.07, ResetAt: resetW},
+	})
+	fetchAccountQuotaFn = func(id int64) (*AccountQuotaSnapshot, error) { return getAccountQuotaSnapshot(id), nil }
+	quotaResetFn = func(id int64) (time.Time, bool) { return time.Time{}, false }
+
+	neon := Models["gemini-4-neon"]
+	// 把两个号都设为冷却，使 a1 即使被兜底选中也处于冷却态（isAccountCoolingForModel == true）。
+	// 此时 reqSameAcctRetriesLeft 应为 0（不浪费 2 次同号重试），并在 a1 再次降级后放行/切号而不死循环。
+	downgradeMu.Lock()
+	downgradeUntil[downgradeKey{a1, neon.Upstream}] = now.Add(10 * time.Minute)
+	downgradeUntil[downgradeKey{a2, neon.Upstream}] = now.Add(10 * time.Minute)
+	downgradeMu.Unlock()
+
+	oldRun := runConversationTurn
+	t.Cleanup(func() { runConversationTurn = oldRun })
+	var seenRetries []int
+	var calls int32
+	runConversationTurn = func(prompt string, mc ModelConfig, conv *convState, pending []pendingUpload, onDelta, onReasoning func(string)) (*StreamResult, error) {
+		atomic.AddInt32(&calls, 1)
+		seenRetries = append(seenRetries, conv.reqSameAcctRetriesLeft)
+		raw := makeModelReplyRaw("c_cool", "r_cool", "rc_cool", "hydrogen cooling", "4 Hydrogen")
+		check := strictLineCheckForRequest(mc, func() int64 { return conv.accountID }, conv.turn > 0, conv.reqExclude, conv.reqSameAcctRetriesLeft)
+		if check != nil {
+			if err := check(strings.TrimSpace(raw)); err != nil {
+				return &StreamResult{AccountID: conv.accountID, UpstreamModel: "4 Hydrogen"}, err
+			}
+		}
+		conv.cid, conv.rid, conv.rcid = "c_cool", "r_cool", "rc_cool"
+		conv.turn++
+		return &StreamResult{Raw: raw, AccountID: conv.accountID, UpstreamModel: "4 Hydrogen"}, nil
+	}
+
+	text, _, _, err := callGeminiConv([]map[string]interface{}{{"role": "user", "content": "hi cooling"}}, neon, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("expected bounded pass-through when all cooling, got err=%v", err)
+	}
+	if text != "hydrogen cooling" {
+		t.Fatalf("unexpected text=%q", text)
+	}
+	if len(seenRetries) == 0 || seenRetries[0] != 0 {
+		t.Fatalf("cooling account should start with reqSameAcctRetriesLeft=0, got %v", seenRetries)
+	}
+	if atomic.LoadInt32(&calls) > 2 {
+		t.Fatalf("cooling accounts must not burn same-account retries or loop, calls=%d", calls)
+	}
+}
+
+func TestAccountQuotaConcurrentReadWriteRace(t *testing.T) {
+	resetQuotaAndDowngrades(t)
+	now := time.Now()
+	setAccountQuotaSnapshot(&AccountQuotaSnapshot{
+		AccountID: 888, Tier: 2, FetchedAt: now.Add(-10 * time.Minute).Unix(),
+		FiveHour: &QuotaBucket{Window: 1, Remaining: 2000, Full: 2400, UsedRatio: 0.16, ResetAt: now.Add(2 * time.Hour).Unix()},
+	})
+	fetchAccountQuotaFn = func(id int64) (*AccountQuotaSnapshot, error) {
+		time.Sleep(1 * time.Millisecond)
+		return nil, fmt.Errorf("upstream transient boom")
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				switch idx % 3 {
+				case 0:
+					if snap := getAccountQuotaSnapshot(888); snap != nil {
+						_ = snap.PendingEst
+						_ = snap.LastError
+					}
+				case 1:
+					noteAccountQuotaSpend(888, 1)
+				case 2:
+					_, _ = refreshAccountQuota(888, i%5 == 0)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestSaveRuntimeConfigRejectsInvalidStrictModelMode(t *testing.T) {
+	cur := rtCfg()
+	bad := cur
+	bad.StrictModelMode = "bogus"
+	if err := saveRuntimeConfig(bad); err == nil {
+		t.Fatal("saveRuntimeConfig must reject invalid strict_model_mode instead of silently normalizing it")
+	}
+	if rtCfg().StrictModelMode != cur.StrictModelMode {
+		t.Fatalf("rejected saveRuntimeConfig mutated runtime config: got %q want %q", rtCfg().StrictModelMode, cur.StrictModelMode)
+	}
+}
+
+func TestModelSkipAccountsExcludesCoolingOnRetryPath(t *testing.T) {
+	resetQuotaAndDowngrades(t)
+	a1 := addTestAccount(t, "skip_a1")
+	a2 := addTestAccount(t, "skip_a2")
+	a3 := addTestAccount(t, "skip_a3")
+	neon := Models["gemini-4-neon"]
+
+	downgradeMu.Lock()
+	downgradeUntil[downgradeKey{a2, neon.Upstream}] = time.Now().Add(10 * time.Minute)
+	downgradeMu.Unlock()
+
+	// strict 模式始终把冷却中的 a2 放进 skip
+	setStrictModelMode(t, strictModeStrict, 10)
+	skipStrict := modelSkipAccounts(neon, map[int64]bool{}, a1)
+	if !skipStrict[a2] || skipStrict[a3] {
+		t.Fatalf("strict mode must skip cooling a2 (%d) and keep healthy a3 (%d), got %v", a2, a3, skipStrict)
+	}
+
+	// auto 模式存在健康备号 a3 时也必须排除冷却号 a2，且只读探针不得污染旁观号 a3 的 last_used_at 和乐观额度
+	setStrictModelMode(t, strictModeAuto, 10)
+	_, _ = getDB().Exec(`UPDATE accounts SET last_used_at=? WHERE id=?`, int64(123456), a3)
+	setAccountQuotaSnapshot(&AccountQuotaSnapshot{
+		AccountID: a3, Tier: 2, FetchedAt: time.Now().Unix(),
+		FiveHour: &QuotaBucket{Window: 1, Remaining: 2000, Full: 2400, UsedRatio: 0.16, ResetAt: time.Now().Add(2 * time.Hour).Unix()},
+	})
+	skipAuto := modelSkipAccounts(neon, map[int64]bool{}, a1)
+	if !skipAuto[a2] || skipAuto[a3] {
+		t.Fatalf("auto mode with healthy alternate must skip cooling a2, got %v", skipAuto)
+	}
+	if a3After := accountByID(a3); a3After == nil || a3After.LastUsedAt != 123456 {
+		t.Fatalf("modelSkipAccounts must not mutate bystander last_used_at, got %+v", a3After)
+	}
+	if snap3 := getAccountQuotaSnapshot(a3); snap3 == nil || snap3.PendingEst != 0 {
+		t.Fatalf("modelSkipAccounts must not deduct bystander PendingEst, got %+v", snap3)
+	}
+
+	// auto 模式当剩余备号全在冷却时，才退回 exclude 允许兜底
+	downgradeMu.Lock()
+	downgradeUntil[downgradeKey{a3, neon.Upstream}] = time.Now().Add(10 * time.Minute)
+	downgradeMu.Unlock()
+	skipAutoAllCooling := modelSkipAccounts(neon, map[int64]bool{}, a1)
+	if skipAutoAllCooling[a2] || skipAutoAllCooling[a3] {
+		t.Fatalf("auto mode when all alternates cooling should fall back to exclude, got %v", skipAutoAllCooling)
+	}
+}
+
+func TestEmptyContentFrameFailoverFreshAndContinuation(t *testing.T) {
+	resetQuotaAndDowngrades(t)
+	clearConvStore()
+	t.Cleanup(clearConvStore)
+	rtMu.Lock()
+	rtVal.MultiTurn = true
+	rtVal.AutoDeleteConversation = false
+	rtMu.Unlock()
+
+	if code := extractBardErrorCode(rejectedRaw); code != "1096" {
+		t.Fatalf("extractBardErrorCode(rejectedRaw) = %q, want 1096", code)
+	}
+
+	a1 := addTestAccount(t, "empty_a1")
+	a2 := addTestAccount(t, "empty_a2")
+	now := time.Now()
+	reset5h := now.Add(3 * time.Hour).Unix()
+	resetW := now.Add(72 * time.Hour).Unix()
+	// a1 额度更高，调度先挑 a1
+	setAccountQuotaSnapshot(&AccountQuotaSnapshot{
+		AccountID: a1, Tier: 2, FetchedAt: now.Unix(),
+		FiveHour: &QuotaBucket{Window: 1, Remaining: 2200, Full: 2400, UsedRatio: 0.08, ResetAt: reset5h},
+		Weekly:   &QuotaBucket{Window: 2, Remaining: 45000, Full: 48384, UsedRatio: 0.07, ResetAt: resetW},
+	})
+	setAccountQuotaSnapshot(&AccountQuotaSnapshot{
+		AccountID: a2, Tier: 2, FetchedAt: now.Unix(),
+		FiveHour: &QuotaBucket{Window: 1, Remaining: 1500, Full: 2400, UsedRatio: 0.37, ResetAt: reset5h},
+		Weekly:   &QuotaBucket{Window: 2, Remaining: 45000, Full: 48384, UsedRatio: 0.07, ResetAt: resetW},
+	})
+
+	oldRun := runConversationTurn
+	t.Cleanup(func() { runConversationTurn = oldRun })
+	neon := Models["gemini-4-neon"]
+
+	// 1. 新会话首轮在 a1 收到 215B 空内容帧 → 同一请求内自动切到 a2 成功返回 200
+	var a1Tries, a2Tries int32
+	runConversationTurn = func(prompt string, mc ModelConfig, conv *convState, pending []pendingUpload, onDelta, onReasoning func(string)) (*StreamResult, error) {
+		if conv.accountID == a1 {
+			atomic.AddInt32(&a1Tries, 1)
+			return &StreamResult{AccountID: a1}, &emptyContentFrameError{AccountID: a1, RawLen: 215, Code: "1096", Turn: conv.turn}
+		}
+		atomic.AddInt32(&a2Tries, 1)
+		raw := makeModelReplyRaw("c_ok_a2", "r_ok_a2", "rc_ok_a2", "recovered on a2", "4 Neon")
+		conv.cid, conv.rid, conv.rcid = "c_ok_a2", "r_ok_a2", "rc_ok_a2"
+		conv.turn++
+		return &StreamResult{Raw: raw, AccountID: a2, UpstreamModel: "4 Neon"}, nil
+	}
+
+	text, _, res, err := callGeminiConv([]map[string]interface{}{{"role": "user", "content": "fresh failover"}}, neon, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("fresh emptyContentFrameError should failover to a2, got err=%v", err)
+	}
+	if text != "recovered on a2" || res.AccountID != a2 || atomic.LoadInt32(&a1Tries) != 1 || atomic.LoadInt32(&a2Tries) != 1 {
+		t.Fatalf("unexpected fresh failover result: text=%q acct=%d a1=%d a2=%d", text, res.AccountID, a1Tries, a2Tries)
+	}
+
+	// 2. 续接轮次在 a1 收到 215B 空内容帧 → 自动迁移到 a2 重发全量历史成功返回 200
+	clearConvStore()
+	atomic.StoreInt32(&a1Tries, 0)
+	atomic.StoreInt32(&a2Tries, 0)
+	scope := convScopeKey(neon, nil, nil, "")
+	turn0 := []map[string]interface{}{
+		{"role": "user", "content": "hi turn0"},
+		{"role": "assistant", "content": "hello turn0"},
+	}
+	keys0 := convPrefixKeysWithTools(turn0, scope, false, nil)
+	convPut(keys0[len(keys0)-1], &convState{
+		cid: "c_old_a1", rid: "r_old_a1", rcid: "rc_old_a1", turn: 1,
+		cookie: "SAPISID=empty_a1; SID=x", sapisid: "empty_a1", isLogin: true, accountID: a1,
+	})
+	turn1 := append(append([]map[string]interface{}{}, turn0...), map[string]interface{}{"role": "user", "content": "follow up"})
+	text2, _, res2, err2 := callGeminiConv(turn1, neon, nil, nil, nil, nil)
+	if err2 != nil {
+		t.Fatalf("continuation emptyContentFrameError should migrate to a2, got err=%v", err2)
+	}
+	if text2 != "recovered on a2" || res2.AccountID != a2 || atomic.LoadInt32(&a1Tries) != 1 || atomic.LoadInt32(&a2Tries) != 1 {
+		t.Fatalf("unexpected continuation failover result: text=%q acct=%d a1=%d a2=%d", text2, res2.AccountID, a1Tries, a2Tries)
 	}
 }

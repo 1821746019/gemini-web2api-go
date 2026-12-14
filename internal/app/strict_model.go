@@ -33,9 +33,6 @@ func effectiveStrictModelMode(c RuntimeConfig) string {
 	case strictModeStrict:
 		return strictModeStrict
 	case strictModeOff:
-		if c.StrictModel {
-			return strictModeStrict
-		}
 		return strictModeOff
 	default:
 		if c.StrictModel {
@@ -56,7 +53,7 @@ func normalizeStrictModelConfig(c *RuntimeConfig) {
 		c.StrictModel = false
 	case strictModeAuto, strictModeStrict:
 		c.StrictModel = true
-	default:
+	case "":
 		if c.StrictModel {
 			c.StrictModelMode = strictModeStrict
 		} else {
@@ -240,6 +237,25 @@ func markDowngraded(accountID int64, mc ModelConfig) {
 	}()
 }
 
+func isAccountCoolingForModel(accountID int64, mc ModelConfig) bool {
+	if accountID <= 0 || mc.Upstream == "" {
+		return false
+	}
+	now := time.Now()
+	downgradeMu.Lock()
+	defer downgradeMu.Unlock()
+	key := downgradeKey{accountID, mc.Upstream}
+	until, ok := downgradeUntil[key]
+	if !ok {
+		return false
+	}
+	if !until.After(now) {
+		delete(downgradeUntil, key)
+		return false
+	}
+	return true
+}
+
 // coolingAccounts 返回正在为 mc 冷却的号，以及其中最早那个还要多久解冻。顺手清掉过期项。
 func coolingAccounts(mc ModelConfig) (map[int64]bool, time.Duration) {
 	out := map[int64]bool{}
@@ -280,6 +296,49 @@ func hasSufficientAlternateAccount(mc ModelConfig, currentID int64, exclude map[
 		}
 	}
 	return false
+}
+
+func hasEnabledAccountExcept(skip map[int64]bool) bool {
+	for _, a := range accountList() {
+		if a.Status == "enabled" && !skip[a.ID] {
+			return true
+		}
+	}
+	return false
+}
+
+// modelSkipAccounts 为直接指定账号（如同号重试）构建兜底换号时的跳过集合，
+// 与 pickAccountForModel 保持一致：strict 模式始终排除冷却号；auto 模式在存在非冷却备号时排除冷却号。
+func modelSkipAccounts(mc ModelConfig, exclude map[int64]bool, currentID int64) map[int64]bool {
+	base := map[int64]bool{}
+	for id := range exclude {
+		base[id] = true
+	}
+	mode := effectiveStrictModelMode(rtCfg())
+	if mode == strictModeOff || mc.Upstream == "" {
+		return base
+	}
+	merged := map[int64]bool{}
+	for id := range base {
+		merged[id] = true
+	}
+	cooling, _ := coolingAccounts(mc)
+	for id := range cooling {
+		merged[id] = true
+	}
+	if mode == strictModeAuto && len(merged) > len(base) {
+		probe := map[int64]bool{}
+		for id := range merged {
+			probe[id] = true
+		}
+		if currentID > 0 {
+			probe[currentID] = true
+		}
+		if !hasEnabledAccountExcept(probe) {
+			return base
+		}
+	}
+	return merged
 }
 
 // pickAccountForModel 挑号，跳过 exclude（本次请求里已经被降级过的）和正在为 mc 冷却的号。

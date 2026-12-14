@@ -101,31 +101,39 @@ func setAPIKey(k string) error {
 	return nil
 }
 
+func extractRequestAPIKey(r *http.Request) string {
+	got := ""
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		got = strings.TrimSpace(h[7:])
+	}
+	if got == "" {
+		got = strings.TrimSpace(r.Header.Get("x-api-key"))
+	}
+	if got == "" {
+		got = strings.TrimSpace(r.Header.Get("x-goog-api-key"))
+	}
+	if got == "" {
+		got = strings.TrimSpace(r.URL.Query().Get("key"))
+	}
+	return got
+}
+
+func apiKeyValid(r *http.Request) bool {
+	key := getAPIKey()
+	if key == "" {
+		return true
+	}
+	got := extractRequestAPIKey(r)
+	return got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(key)) == 1
+}
+
 // requireAPIKey wraps a /v1/* handler with bearer-token auth.
 // Accepts: "Authorization: Bearer xxx" (OpenAI SDK default), "x-api-key: xxx",
 // and Google SDK 的两种写法："x-goog-api-key: xxx" 头或 "?key=xxx" 查询参数
 // （/v1beta 原生 Gemini 接口的客户端只会这么带，不认就一律 401）。
 func requireAPIKey(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		key := getAPIKey()
-		if key == "" {
-			next(w, r)
-			return
-		}
-		got := ""
-		if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-			got = strings.TrimSpace(h[7:])
-		}
-		if got == "" {
-			got = strings.TrimSpace(r.Header.Get("x-api-key"))
-		}
-		if got == "" {
-			got = strings.TrimSpace(r.Header.Get("x-goog-api-key"))
-		}
-		if got == "" {
-			got = strings.TrimSpace(r.URL.Query().Get("key"))
-		}
-		if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(key)) != 1 {
+		if !apiKeyValid(r) {
 			writeJSON(w, 401, map[string]interface{}{
 				"error": map[string]string{
 					"message": "Invalid API key. Set Authorization: Bearer <key>, x-api-key or x-goog-api-key header.",
@@ -133,6 +141,18 @@ func requireAPIKey(next http.HandlerFunc) http.HandlerFunc {
 					"code":    "invalid_api_key",
 				},
 			})
+			return
+		}
+		next(w, r)
+	}
+}
+
+// requireAnthropicAPIKey 为 Anthropic /v1/messages* 端点返回标准 Anthropic authentication_error 信封。
+func requireAnthropicAPIKey(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !apiKeyValid(r) {
+			writeAnthropicError(w, 401, "authentication_error",
+				"Invalid API key. Set x-api-key or Authorization: Bearer <key> header.")
 			return
 		}
 		next(w, r)
