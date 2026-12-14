@@ -76,6 +76,10 @@ type Config struct {
 	// 严格模型校验（#41）：服务端自报的模型跟请求的不一致（额度用完被静默降级）时
 	// 不把降级回答当成功，换号重试，全池降级就回 429。默认 false。见 strict_model.go。
 	StrictModel bool `json:"strict_model"`
+	// 严格模型模式：""（沿用 strict_model 布尔值）/ "off" / "auto"（有充足备号才切换，全池见底放行）/ "strict"（全池见底报 429）。
+	StrictModelMode string `json:"strict_model_mode"`
+	// auto 模式下触发切号所需的备号最低 5h 剩余额度百分比（0..95），默认 10。
+	StrictModelMinQuotaPct int `json:"strict_model_min_quota_pct"`
 	// 被降级的号在该模型上冷却多久（分钟），0 = 不记。网页端用量按 5 小时滚动窗算，默认 300。
 	StrictModelCooldownMin int `json:"strict_model_cooldown_min"`
 	// 流式保活间隔（秒），0 = 关（默认）。见 keepalive.go。
@@ -137,6 +141,8 @@ func defaultConfig() Config {
 		WebChannel:             false,
 		FirefoxFingerprint:     false,
 		StrictModel:             false,
+		StrictModelMode:         "",
+		StrictModelMinQuotaPct:  10,
 		StrictModelCooldownMin:  300,
 		RotateIntervalMin:       20,
 		ThoughtsTokenMultiplier: 10,

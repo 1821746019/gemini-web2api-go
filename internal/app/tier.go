@@ -105,6 +105,9 @@ func accountQuotaReset(accountID int64) (time.Time, bool) {
 		logf("[strict_model] 账号 #%d 查用量失败: %v", accountID, err)
 		return time.Time{}, false
 	}
+	if snap, perr := parseUsageSnapshot(accountID, body, time.Now()); perr == nil {
+		setAccountQuotaSnapshot(snap)
+	}
 	return exhaustedQuotaReset(body)
 }
 

@@ -199,6 +199,8 @@ func accountDelete(id int64) error {
 	_, err := getDB().Exec(`DELETE FROM accounts WHERE id=?`, id)
 	if err == nil {
 		resetAccountRotateCooldown(id)
+		deleteAccountQuotaSnapshot(id)
+		clearAccountDowngrades(id)
 	}
 	return err
 }
@@ -527,19 +529,29 @@ func pickCookieAccount() (*CookieAccount, bool) {
 	return pickCookieAccountExcept(nil)
 }
 
-// pickCookieAccountExcept 同上，但跳过本次已经试过的账号。
+// touchAccountLastUsed 在多轮续接实际发起请求时同步刷新 last_used_at，
+// 避免刚连续承接几十轮重会话的账号在挑号器眼里仍显得"最久未用"。
+func touchAccountLastUsed(id int64) {
+	if id <= 0 {
+		return
+	}
+	_, _ = getDB().Exec(`UPDATE accounts SET last_used_at=? WHERE id=?`, time.Now().Unix(), id)
+}
+
+// pickCookieAccountExcept 从池里挑一个 enabled 账号并跳过 skip。
 //
-// 存在的理由：一个 cookie 失效不该让整个请求失败。池子里 2 个号坏 1 个，
-// 轮转会让大约一半请求撞上坏号 —— 表现就是"成功率莫名其妙很低"，而每次失败
-// 看起来都像是上游的问题。
+// 调度优先级（保证确定性、无传递性缺陷）：
+//  1. 健康度：fail_count 最小的排前面（好号永远优先于鉴权失败中的坏号）；
+//  2. 额度分桶：未耗尽且周余量正常（或尚无额度缓存） > 未耗尽但周余量低（<5%） > 已耗尽；
+//  3. 水位拉平 + 防扎堆两步法：
+//     - 先找出同分桶内有 5h 缓存账号的最大有效剩余 credits (maxRem) 与比例 (maxPct)；
+//     - 凡与最优号差距在 15% 容差带内（或无缓存）的账号进入第一梯队；
+//     - 在第一梯队内按真实 last_used_at ASC, id ASC 选最近最不活跃的号；
+//  4. 选中后立即更新 last_used_at 并在内存里乐观预扣一小笔估算 credits，
+//     避免 5 分钟缓存刷新窗内突发多个新会话扎堆打在同一个号上。
 func pickCookieAccountExcept(skip map[int64]bool) (*CookieAccount, bool) {
 	pickMu.Lock()
 	defer pickMu.Unlock()
-	// 健康的排前面，同样健康的按最久未用轮转。
-	//
-	// 不这么排的话坏号会跟好号平起平坐地轮到，而挑到坏号时它没有绑定的出口，
-	// 出口就按"无偏好"选了；等换号换到好号，出口已经定死 —— 于是好号的出口
-	// 粘性被坏号带偏。实测 1 好 2 坏时出口在两个代理间对半分。
 	rows, err := getDB().Query(
 		`SELECT id, label, cookie, status, note, created_at, last_used_at, last_ok_at, last_error, fail_count, proxy_id, authuser
 		 FROM accounts WHERE status='enabled' ORDER BY fail_count ASC, last_used_at ASC, id ASC`)
@@ -547,6 +559,8 @@ func pickCookieAccountExcept(skip map[int64]bool) (*CookieAccount, bool) {
 		return nil, false
 	}
 	defer rows.Close()
+
+	var cands []CookieAccount
 	for rows.Next() {
 		var a CookieAccount
 		if err := rows.Scan(&a.ID, &a.Label, &a.Cookie, &a.Status, &a.Note,
@@ -556,10 +570,112 @@ func pickCookieAccountExcept(skip map[int64]bool) (*CookieAccount, bool) {
 		if skip[a.ID] {
 			continue
 		}
-		_, _ = getDB().Exec(`UPDATE accounts SET last_used_at=? WHERE id=?`, time.Now().Unix(), a.ID)
-		return &a, true
+		cands = append(cands, a)
 	}
-	return nil, false
+	if len(cands) == 0 {
+		return nil, false
+	}
+
+	chosen := selectBestAccountCandidate(cands, time.Now())
+	_, _ = getDB().Exec(`UPDATE accounts SET last_used_at=? WHERE id=?`, time.Now().Unix(), chosen.ID)
+	noteAccountQuotaSpend(chosen.ID, quotaOptimisticNewConv)
+	return &chosen, true
+}
+
+func selectBestAccountCandidate(cands []CookieAccount, now time.Time) CookieAccount {
+	// 1. 仅保留 fail_count 最小的一批（rows 已按 fail_count ASC 排序）
+	minFail := cands[0].FailCount
+	var healthy []CookieAccount
+	for _, a := range cands {
+		if a.FailCount == minFail {
+			healthy = append(healthy, a)
+		}
+	}
+
+	// 2. 按额度健康度分 3 档：0=正常/无缓存，1=周余量<5%，2=已耗尽
+	type scored struct {
+		acct    CookieAccount
+		tier    int
+		has5h   bool
+		rem5h   float64
+		full5h  float64
+		ratio5h float64
+	}
+	bestTier := 3
+	items := make([]scored, 0, len(healthy))
+	for _, a := range healthy {
+		snap := getAccountQuotaSnapshot(a.ID)
+		sc := scored{acct: a, tier: 0}
+		if snap != nil {
+			rem5h, full5h, ratio5h, exh5h, ok5h := snap.effectiveFiveHour(now)
+			_, _, ratioW, exhW, okW := snap.effectiveWeekly(now)
+			sc.has5h, sc.rem5h, sc.full5h, sc.ratio5h = ok5h, rem5h, full5h, ratio5h
+			switch {
+			case (ok5h && exh5h) || (okW && exhW):
+				sc.tier = 2
+			case okW && ratioW < quotaWeeklyLowRatio:
+				sc.tier = 1
+			default:
+				sc.tier = 0
+			}
+		}
+		if sc.tier < bestTier {
+			bestTier = sc.tier
+		}
+		items = append(items, sc)
+	}
+
+	// 3. 在最佳分桶内找出最高有效 5h 剩余 credits / 比例，构建 15% 容差带第一梯队
+	var maxRem, maxFull, maxRatio float64
+	hasAny5h := false
+	for _, it := range items {
+		if it.tier != bestTier || !it.has5h {
+			continue
+		}
+		hasAny5h = true
+		if it.rem5h > maxRem {
+			maxRem = it.rem5h
+		}
+		if it.full5h > maxFull {
+			maxFull = it.full5h
+		}
+		if it.ratio5h > maxRatio {
+			maxRatio = it.ratio5h
+		}
+	}
+
+	var top []CookieAccount
+	for _, it := range items {
+		if it.tier != bestTier {
+			continue
+		}
+		if !hasAny5h || !it.has5h {
+			top = append(top, it.acct)
+			continue
+		}
+		pctDiff := maxRatio - it.ratio5h
+		remDiff := maxRem - it.rem5h
+		remBand := maxFull * quotaScheduleBandRatio
+		if pctDiff < quotaScheduleBandRatio && (maxFull <= 0 || remDiff < remBand) {
+			top = append(top, it.acct)
+		}
+	}
+	if len(top) == 0 {
+		for _, it := range items {
+			if it.tier == bestTier {
+				top = append(top, it.acct)
+			}
+		}
+	}
+
+	// 4. 第一梯队内按 last_used_at ASC, id ASC 挑最久未用（防并发扎堆）
+	best := top[0]
+	for _, a := range top[1:] {
+		if a.LastUsedAt < best.LastUsedAt || (a.LastUsedAt == best.LastUsedAt && a.ID < best.ID) {
+			best = a
+		}
+	}
+	return best
 }
 
 // markCookieByStatus 按上游返回回写 cookie 健康度。

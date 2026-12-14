@@ -157,6 +157,16 @@
   .kpi .value { font-size: 27px; font-weight: 400; letter-spacing: -.02em;
                 line-height: 1.2; color: var(--text); font-variant-numeric: tabular-nums; }
   .kpi .sub { color: var(--muted); font-size: 11.5px; margin-top: 3px; }
+  .quota-cell { display: flex; flex-direction: column; gap: 3px; min-width: 126px; }
+  .quota-row { display: flex; align-items: center; gap: 6px; font-size: 11.5px; line-height: 1.25; font-variant-numeric: tabular-nums; }
+  .quota-lbl { color: var(--muted); width: 18px; flex: none; }
+  .quota-bar { flex: 1; height: 4px; border-radius: 2px; background: var(--outline-soft); overflow: hidden; min-width: 34px; }
+  .quota-fill { height: 100%; border-radius: 2px; background: var(--ok); }
+  .quota-fill.warn { background: var(--warn); }
+  .quota-fill.fail { background: var(--fail); }
+  .quota-pct { font-weight: 500; min-width: 30px; text-align: right; }
+  .quota-rst { color: var(--muted); font-size: 11px; }
+  .quota-cool { font-size: 11px; color: var(--warn); }
 
   /* ── 表格 ───────────────────────────────────────────────────────────── */
   table { width: 100%; border-collapse: collapse; font-size: 13px; table-layout: fixed; }
@@ -703,12 +713,50 @@ const pages = {
     const data = await api('api/cookies');
     const items = data.items || [];
     const deadN = items.filter(a => a.health === 'dead').length;
+    const fmtHM = ts => {
+      if (!ts) return '';
+      const d = new Date(ts * 1000);
+      return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+    };
+    const fmtMD = ts => {
+      if (!ts) return '';
+      const d = new Date(ts * 1000);
+      return String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    };
+    const renderQuota = a => {
+      const q = a.quota;
+      if (!q || (!q.five_hour && !q.weekly && !q.cooling_until)) {
+        const errTip = q && q.last_error ? ` title="${escapeHtml(q.last_error)}"` : '';
+        return `<span style="color:var(--muted)"${errTip}>—</span>`;
+      }
+      const clsOf = pct => pct <= 10 ? 'fail' : pct <= 30 ? 'warn' : '';
+      const tips = [];
+      if (q.tier_label) tips.push(q.tier_label);
+      if (q.five_hour) tips.push(`5h: ${q.five_hour.remaining}/${q.five_hour.full} (${q.five_hour.remaining_pct}%${q.five_hour.reset_at ? ', ' + (LANG === 'en' ? 'resets ' : '重置 ') + fmt.ts(q.five_hour.reset_at) : ''})`);
+      if (q.weekly) tips.push(`${LANG === 'en' ? '7d' : '周'}: ${q.weekly.remaining}/${q.weekly.full} (${q.weekly.remaining_pct}%${q.weekly.reset_at ? ', ' + (LANG === 'en' ? 'resets ' : '重置 ') + fmt.ts(q.weekly.reset_at) : ''})`);
+      if (q.fetched_at) tips.push((LANG === 'en' ? 'updated ' : '更新 ') + fmt.ts(q.fetched_at));
+      if (q.last_error) tips.push(q.last_error);
+      let html = `<div class="quota-cell" title="${escapeHtml(tips.join(' · '))}">`;
+      if (q.five_hour) {
+        const b = q.five_hour;
+        html += `<div class="quota-row"><span class="quota-lbl">5h</span><span class="quota-bar"><span class="quota-fill ${clsOf(b.remaining_pct)}" style="width:${b.remaining_pct}%"></span></span><span class="quota-pct">${b.remaining_pct}%</span>${b.reset_at ? `<span class="quota-rst">${fmtHM(b.reset_at)}</span>` : ''}</div>`;
+      }
+      if (q.weekly) {
+        const b = q.weekly;
+        html += `<div class="quota-row"><span class="quota-lbl">${LANG === 'en' ? '7d' : '周'}</span><span class="quota-bar"><span class="quota-fill ${clsOf(b.remaining_pct)}" style="width:${b.remaining_pct}%"></span></span><span class="quota-pct">${b.remaining_pct}%</span>${b.reset_at ? `<span class="quota-rst">${fmtMD(b.reset_at)}</span>` : ''}</div>`;
+      }
+      if (q.cooling_until && q.cooling_until > Date.now() / 1000) {
+        html += `<div class="quota-cool">${LANG === 'en' ? 'Cooling → ' : '冷却至 '}${fmtHM(q.cooling_until)}</div>`;
+      }
+      return html + '</div>';
+    };
     return `
       <div class="panel page-fill">
         <h2>Cookie 池
           <span class="controls">
             ${deadN > 0 ? '<span class="badge fail" style="margin-right:8px" title="' + t('这些号鉴权在失败，多半 cookie 过期了，建议用 Firefox 重新导出') + '">' + deadN + ' ' + t('疑似失效') + '</span>' : ''}
             <span class="badge ${data.enabled > 0 ? 'ok' : 'muted'}" style="margin-right:8px">${LANG === 'en' ? (data.enabled || 0) + ' active / ' + (data.total || 0) + ' total' : (data.enabled || 0) + ' 启用 / ' + (data.total || 0) + ' 共'}</span>
+            <button class="btn muted" onclick="refreshCookieQuotas(this)" style="margin-right:6px">刷新额度</button>
             <button class="btn" onclick="addCookieAcct()">+ 导入 Cookie</button>
           </span>
         </h2>
@@ -716,10 +764,10 @@ const pages = {
           <summary>每行一个 Google 登录态账号</summary>
           <div class="body">
             粘贴 gemini.google.com 下的<b>完整 cookie 串</b>（至少含 SID / HSID / SSID /
-            APISID / SAPISID / __Secure-1PSID / __Secure-1PSIDTS）。请求时按<b>最久未用优先</b>自动轮转挑一个
-            启用的账号，媒体生成有每账号 10/天 的配额，配越多号总容量越大。<br><br>
+            APISID / SAPISID / __Secure-1PSID / __Secure-1PSIDTS）。请求时优先挑<b>剩余额度充裕且最近更不活跃</b>的启用账号，
+            媒体生成有每账号 10/天 的配额，配越多号总容量越大。<br><br>
             凭证保存后<b>不再回传浏览器</b>，列表只显示脱敏摘要（cookie 数 / 关键项 /
-            SAPISID 末 4 位 / 失败次数）。缺 <code>__Secure-1PSIDTS</code> 的号会标黄，
+            SAPISID 末 4 位 / 失败次数 / 5h 与周剩余额度）。缺 <code>__Secure-1PSIDTS</code> 的号会标黄，
             首次保活会尝试向 Google 补发；若反复失败请用 <b>Firefox</b> 重新导出
             （Chrome 新版本的设备绑定会话续不了）。
           </div>
@@ -727,13 +775,13 @@ const pages = {
         <div class="table-scroll">
           <table>
             <colgroup>
-              <col style="width:48px"><col style="width:160px"><col style="width:80px">
-              <col style="width:150px"><col style="width:92px"><col style="width:64px">
-              <col style="width:150px"><col><col style="width:150px">
+              <col style="width:48px"><col style="width:150px"><col style="width:76px">
+              <col style="width:155px"><col style="width:140px"><col style="width:88px"><col style="width:58px">
+              <col style="width:142px"><col><col style="width:150px">
             </colgroup>
             <thead><tr>
               <th class="nw">ID</th><th class="nw">标签</th><th class="nw">状态</th>
-              <th class="nw">关键 Cookie</th><th class="nw">SAPISID</th><th class="nw">失败</th>
+              <th class="nw">额度</th><th class="nw">关键 Cookie</th><th class="nw">SAPISID</th><th class="nw">失败</th>
               <th class="nw">最近成功</th><th>最近错误</th><th class="nw">操作</th>
             </tr></thead>
             <tbody>${items.map(a => `
@@ -746,6 +794,7 @@ const pages = {
                   : a.health === 'unknown' ? '<span class="badge warn" title="还没成功用过，点「检测」确认">待检测</span>'
                   : '<span class="badge ok">正常</span>'
                 }</td>
+                <td class="nw">${renderQuota(a)}</td>
                 <td class="nw" title="${LANG === 'en' ? 'Total ' + a.cookie_count + ' cookies, key items: ' + (a.key_cookies||[]).join(' / ') : '共 ' + a.cookie_count + ' 个 cookie，关键项：' + (a.key_cookies||[]).join(' / ')}">
                   <span class="badge ${a.has_1psidts && a.has_osid ? 'ok' : 'warn'}">${(a.key_cookies||[]).length}/10 项</span>
                   ${a.has_1psidts ? '' : '<span class="badge warn" title="缺 __Secure-1PSIDTS，首次保活会尝试补发；失败请用 Firefox 重新导出">缺 TS</span>'}
@@ -764,7 +813,7 @@ const pages = {
                     <button class="btn danger" onclick="delCookieAcct(${a.id})">删除</button>
                   </span>
                 </td>
-              </tr>`).join('') || '<tr><td colspan="9" class="empty">Cookie 池是空的。点「+ 导入 Cookie」加一个登录态账号。</td></tr>'}
+              </tr>`).join('') || '<tr><td colspan="10" class="empty">Cookie 池是空的。点「+ 导入 Cookie」加一个登录态账号。</td></tr>'}
             </tbody>
           </table>
         </div>
@@ -1116,10 +1165,17 @@ const RT_GROUPS = [
         hint: '每个号第一次用到哪个代理就绑定哪个。关：绑定的代理满了或在熔断冷却时换别的出口并重新绑定，可用性优先（默认）。开：这时只换号、不换出口，号都出不去就返回 429；同一个号始终从同一个 IP 出去。代理被删除或手动禁用时仍会重新绑定。在 Cookie 池里可以手动指定绑定' },
       { k: 'fallback_anon', label: 'cookie 失效时降级匿名', type: 'bool',
         hint: '关：直接报错，能立刻发现该换号了（默认）。开：继续跑，但要登录的模型会被静默降级成 3.5 Flash-Lite、思考链消失，客户端看不出来' },
-      { k: 'strict_model', label: '严格模型校验', type: 'bool',
-        hint: '开：服务端自报的模型跟请求的不一致时（通常是这个号这一档额度用完、被静默降级），不把降级后的回答当成功返回，而是换下一个号重试；全池都被降级就回 429 insufficient_quota（code: model_downgraded）。流式在吐出第一个字之前就判断。关：照常返回降级后的回答（默认）' },
+      { k: 'strict_model_mode', label: '严格模型校验', type: 'select',
+        options: [
+          { v: 'off', l: '关闭' },
+          { v: 'auto', l: '智能切换（全池见底放行）' },
+          { v: 'strict', l: '严格模式（全池见底报 429）' },
+        ],
+        hint: '智能切换：降级时若新会话先同号重试至多 2 次，确认耗尽且有充足备号才切换（续接会话无感迁移），全池见底直接放行不报错；严格模式：绝不放行降级，全池见底回 429 insufficient_quota' },
+      { k: 'strict_model_min_quota_pct', label: '备号最低余量（%）', type: 'int', min: 0, max: 95,
+        hint: '智能切换模式下，只有其他可用账号 5h 剩余额度 ≥ 该百分比时才切号；低于该值说明全池见底，直接放行降级响应。默认 10（0=只要备号未归零就切）' },
       { k: 'strict_model_cooldown_min', label: '降级冷却（分钟）', type: 'int', min: 0, max: 10080,
-        hint: '严格模型校验开着时，被降级的号在这个模型上歇多久再用。网页端用量按 5 小时窗口算，默认 300；0=不记，每次请求都重新试' },
+        hint: '严格模型校验开启时，被降级的号在该模型上冷却多久。查到桶已用完会自动对齐到重置时间；查到仍有余量会缩短为 2 分钟短退避。默认 300；0=不记' },
     ],
   },
   {
@@ -1144,9 +1200,10 @@ async function loadRtCfg() {
     const v = rtCfgCache[f.k];
     let input;
     if (f.type === 'select') {
-      input = `<select id="rt_${f.k}">` + rtModels.map(m =>
-        `<option value="${escapeHtml(m)}" ${m === v ? 'selected' : ''}>${escapeHtml(m)}</option>`
-      ).join('') + '</select>';
+      const opts = f.options
+        ? f.options.map(o => `<option value="${escapeHtml(o.v)}" ${o.v === v ? 'selected' : ''}>${escapeHtml(t(o.l))}</option>`).join('')
+        : rtModels.map(m => `<option value="${escapeHtml(m)}" ${m === v ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('');
+      input = `<select id="rt_${f.k}">${opts}</select>`;
     } else if (f.type === 'int') {
       input = `<input type="number" id="rt_${f.k}" value="${v}" min="${f.min}" max="${f.max}">`;
     } else {
@@ -1550,6 +1607,21 @@ async function editCookieAcct(id, label, note, authuser, proxyId) {
   if (j.error) return flash(t('保存失败：') + t(j.error));
   flash(t('已保存'));
   await refreshPage();
+}
+
+async function refreshCookieQuotas(btn) {
+  const old = btn.textContent;
+  btn.textContent = t('刷新中…'); btn.disabled = true;
+  try {
+    const r = await fetch('api/cookies/quota', { method: 'POST', credentials: 'include' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { flash(t('刷新失败：') + t(d.error || r.status)); return; }
+    const errN = d.errors ? Object.keys(d.errors).length : 0;
+    flash(errN > 0 ? t('额度已刷新（部分失败）') : t('额度已刷新'));
+    await refreshPage();
+  } finally {
+    btn.textContent = old; btn.disabled = false;
+  }
 }
 
 // 检测 cookie 还有没有登录态。判据是 /app 页面里有没有 SNlM0e——cookie 失效时
@@ -2535,12 +2607,24 @@ const I18N_EN = {
   '每个号第一次用到哪个代理就绑定哪个。关：绑定的代理满了或在熔断冷却时换别的出口并重新绑定，可用性优先（默认）。开：这时只换号、不换出口，号都出不去就返回 429；同一个号始终从同一个 IP 出去。代理被删除或手动禁用时仍会重新绑定。在 Cookie 池里可以手动指定绑定':
     'Each account is bound to the first proxy it uses. Off: when the bound proxy is full or cooling down after failures, another proxy is used and the binding moves (availability first, default). On: another account is used instead and the proxy never changes; if no account can go out, it returns 429. An account always leaves from the same IP. Deleting or disabling a proxy still allows rebinding. The binding can be set manually in the Cookie pool',
   'cookie 失效时降级匿名': 'Downgrade to anonymous when cookie fails',
+  '刷新额度': 'Refresh quota',
+  '刷新中…': 'Refreshing...',
+  '额度': 'Quota',
+  '额度已刷新': 'Quota refreshed',
+  '额度已刷新（部分失败）': 'Quota refreshed (some failed)',
+  '刷新失败：': 'Refresh failed: ',
+  '关闭': 'Off',
+  '智能切换（全池见底放行）': 'Auto (failover when spare quota, pass through if exhausted)',
+  '严格模式（全池见底报 429）': 'Strict (return 429 when pool exhausted)',
+  '备号最低余量（%）': 'Min spare quota (%)',
   '严格模型校验': 'Strict model check',
-  '开：服务端自报的模型跟请求的不一致时（通常是这个号这一档额度用完、被静默降级），不把降级后的回答当成功返回，而是换下一个号重试；全池都被降级就回 429 insufficient_quota（code: model_downgraded）。流式在吐出第一个字之前就判断。关：照常返回降级后的回答（默认）':
-    'On: when the model the server reports differs from the one requested (usually this account ran out of quota for that tier and was silently downgraded), the downgraded answer is not returned as a success — the request retries on the next account; if the whole pool is downgraded it returns 429 insufficient_quota (code: model_downgraded). For streaming this is decided before the first token is sent. Off: returns the downgraded answer as usual (default)',
+  '智能切换：降级时若新会话先同号重试至多 2 次，确认耗尽且有充足备号才切换（续接会话无感迁移），全池见底直接放行不报错；严格模式：绝不放行降级，全池见底回 429 insufficient_quota':
+    'Auto: retries fresh turns up to 2x on the same account for transient jitter, fails over (or seamlessly migrates resumed sessions) when another account has spare quota, and passes through when the whole pool is low. Strict: never accepts downgrades and returns 429 insufficient_quota when exhausted.',
+  '智能切换模式下，只有其他可用账号 5h 剩余额度 ≥ 该百分比时才切号；低于该值说明全池见底，直接放行降级响应。默认 10（0=只要备号未归零就切）':
+    'In Auto mode, failover only triggers if another healthy account has at least this 5h quota percentage remaining; otherwise the downgraded response is passed through. Default 10 (0 = switch whenever any spare account is non-zero).',
   '降级冷却（分钟）': 'Downgrade cooldown (min)',
-  '严格模型校验开着时，被降级的号在这个模型上歇多久再用。网页端用量按 5 小时窗口算，默认 300；0=不记，每次请求都重新试':
-    'With strict model check on, how long a downgraded account rests for that model before being used again. Web usage is counted over a 5-hour window, so the default is 300; 0 = do not remember, retry on every request',
+  '严格模型校验开启时，被降级的号在该模型上冷却多久。查到桶已用完会自动对齐到重置时间；查到仍有余量会缩短为 2 分钟短退避。默认 300；0=不记':
+    'Fallback cooldown duration for a downgraded account on that model. Aligns to the exact quota reset time when exhausted, or shortens to a 2-minute backoff when jSf9Qc confirms spare quota (transient jitter). Default 300; 0 = do not remember.',
   '明细保留（天）': 'Detail retention (days)',
   '打印请求日志': 'Log requests',
   '同一时刻最多几个请求在飞，0=不限': 'Max requests in flight at once. 0 = unlimited',

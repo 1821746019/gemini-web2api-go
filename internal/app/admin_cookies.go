@@ -70,6 +70,7 @@ func cookieAcctView(a CookieAccount) map[string]interface{} {
 		"proxy_id":     a.ProxyID,
 		"proxy_name":   proxyNameByID(a.ProxyID),
 		"authuser":     a.AuthUser,
+		"quota":        accountQuotaView(a.ID),
 	}
 }
 
@@ -176,7 +177,11 @@ func handleAdminCookieItem(w http.ResponseWriter, r *http.Request) {
 		if action == "check" {
 			for _, a := range accountList() {
 				if a.ID == id {
-					writeJSON(w, 200, checkAccountCookie(a))
+					res := checkAccountCookie(a)
+					if res.OK {
+						refreshAccountQuotaAsync(a.ID, true)
+					}
+					writeJSON(w, 200, res)
 					return
 				}
 			}
@@ -311,5 +316,24 @@ func handleAdminCookieSync(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]interface{}{
 		"success": true, "id": res.ID, "action": res.Action,
 		"message": fmt.Sprintf(msg, res.ID),
+	})
+}
+
+// handleAdminCookieQuotaRefresh — POST /admin/api/cookies/quota 并发刷新所有启用账号的 5h/周额度快照。
+func handleAdminCookieQuotaRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		return
+	}
+	errs := refreshAllEnabledAccountQuotas()
+	accts := accountList()
+	items := make([]map[string]interface{}, 0, len(accts))
+	for _, a := range accts {
+		items = append(items, cookieAcctView(a))
+	}
+	writeJSON(w, 200, map[string]interface{}{
+		"ok":     len(errs) == 0,
+		"items":  items,
+		"errors": errs,
 	})
 }

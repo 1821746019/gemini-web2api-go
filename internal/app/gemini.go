@@ -661,15 +661,28 @@ func streamGenerateWithFilesCtx(ctx context.Context, prompt, latest string, mc M
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// strict_model 换号：被降级的号记冷却、本次排除，换下一个号重来。上限跟 XSRF 换号
-	// 一样是 maxCookieTries——连着几个号都降级，说明池子整体见底，不是撞上个别号。
+	// strict_model 换号：被降级的号若缓存未确认耗尽，先同号最多重试 2 次过滤偶发抖动；
+	// 确认耗尽或仍降级时记冷却并排除，换下一个号重来。上限跟 XSRF 换号一样是 maxCookieTries。
 	exclude := map[int64]bool{}
+	sameAcctRetries := map[int64]int{}
+	retryAccountID := int64(0)
 	var res *StreamResult
 	var err error
-	for try := 0; try < maxCookieTries; try++ {
-		next, nextErr := streamGenerateOnceCtx(ctx, prompt, latest, mc, pending, onDelta, onReasoning, exclude)
+	for acctTries := 0; acctTries < maxCookieTries; {
+		sameLeft := 0
+		if mc.PinAccountID == 0 && effectiveStrictModelMode(rtCfg()) != strictModeOff {
+			if retryAccountID > 0 {
+				if left := maxSameAccountDowngradeRetries - sameAcctRetries[retryAccountID]; left > 0 {
+					sameLeft = left
+				}
+			} else {
+				sameLeft = maxSameAccountDowngradeRetries
+			}
+		}
+		next, nextErr := streamGenerateOnceWithRetryCtx(ctx, prompt, latest, mc, pending, onDelta, onReasoning, exclude, retryAccountID, sameLeft)
+		retryAccountID = 0
 		var exhausted *ModelDowngradedError
-		if try > 0 && errors.As(nextErr, &exhausted) && exhausted.Reported == "" {
+		if acctTries > 0 && errors.As(nextErr, &exhausted) && exhausted.Reported == "" {
 			// 换号时已经没号可挑：报上一个号真实的降级（带自报模型名），补上解冻时间
 			var last *ModelDowngradedError
 			if errors.As(err, &last) {
@@ -677,13 +690,29 @@ func streamGenerateWithFilesCtx(ctx context.Context, prompt, latest string, mc M
 			}
 			return res, err
 		}
-		if try > 0 && next != nil && next.AccountID == 0 && (!rtCfg().FallbackAnon || modelNeedsLogin(mc)) {
+		if acctTries > 0 && next != nil && next.AccountID == 0 && (!rtCfg().FallbackAnon || modelNeedsLogin(mc)) {
 			return res, err
 		}
 		res, err = next, nextErr
-		if ctx.Err() != nil || !retryOnAnotherAccount(res, err, mc, exclude) {
+		if ctx.Err() != nil {
 			return res, err
 		}
+		var mde *ModelDowngradedError
+		if mc.PinAccountID == 0 && (res == nil || (res.Emitted == "" && res.EmittedReasoning == "")) &&
+			errors.As(err, &mde) && mde.AccountID > 0 &&
+			sameAcctRetries[mde.AccountID] < maxSameAccountDowngradeRetries &&
+			!accountQuotaKnownExhausted(mde.AccountID) {
+			sameAcctRetries[mde.AccountID]++
+			retryAccountID = mde.AccountID
+			refreshAccountQuotaAsync(mde.AccountID, true)
+			logf("[strict_model] 账号 #%d 新会话在 %s 上被降级成 %s，先同号重试 (%d/%d)",
+				mde.AccountID, mc.Upstream, mde.Reported, sameAcctRetries[mde.AccountID], maxSameAccountDowngradeRetries)
+			continue
+		}
+		if !retryOnAnotherAccount(res, err, mc, exclude) {
+			return res, err
+		}
+		acctTries++
 	}
 	return res, err
 }
@@ -695,6 +724,11 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 
 func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelConfig, pending []pendingUpload,
 	onDelta, onReasoning func(string), exclude map[int64]bool) (*StreamResult, error) {
+	return streamGenerateOnceWithRetryCtx(ctx, prompt, latest, mc, pending, onDelta, onReasoning, exclude, 0, 0)
+}
+
+func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, mc ModelConfig, pending []pendingUpload,
+	onDelta, onReasoning func(string), exclude map[int64]bool, retryAccountID int64, sameRetriesLeft int) (*StreamResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -719,11 +753,18 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 		}
 		acct = a
 	} else if !anonFirstEligible(mc, len(pending) > 0) {
-		a, s, err := pickAccountForModel(mc, exclude)
-		if err != nil {
-			return &StreamResult{}, err
+		if retryAccountID > 0 {
+			if cand := accountByID(retryAccountID); cand != nil && cand.Status == "enabled" && !exclude[cand.ID] {
+				acct = cand
+			}
 		}
-		acct, skip = a, s
+		if acct == nil {
+			a, s, err := pickAccountForModel(mc, exclude)
+			if err != nil {
+				return &StreamResult{}, err
+			}
+			acct, skip = a, s
+		}
 	}
 	preferProxy := int64(0)
 	if acct != nil {
@@ -1005,7 +1046,7 @@ func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelC
 	rtracker := &deltaTracker{}
 	var fabGate *toolFenceGate
 	var fabTracker *deltaTracker
-	strictCheck := strictLineCheck(mc, func() int64 { return cookieID })
+	strictCheck := strictLineCheckForRequest(mc, func() int64 { return cookieID }, false, exclude, sameRetriesLeft)
 	var lineCB func(string) error
 	if onDelta != nil || onReasoning != nil || strictCheck != nil || withTools {
 		lineCB = func(line string) error {

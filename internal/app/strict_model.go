@@ -12,8 +12,61 @@ import (
 	"time"
 )
 
+const (
+	strictModeOff    = "off"
+	strictModeAuto   = "auto"
+	strictModeStrict = "strict"
+
+	// 新会话在调度选中的号上遇到降级时，若该号缓存未确认耗尽，同号最多重试 2 次以过滤 Google 偶发路由抖动。
+	maxSameAccountDowngradeRetries = 2
+	// 经 jSf9Qc 实测确认仍有充足余量（偶发抖动）时的短退避时长，避免误锁好号 5 小时。
+	downgradeJitterCooldown = 2 * time.Minute
+	// 同一账号同一模型在该窗口内再次降级，即认定为连续降级（不再按偶发抖动放行）。
+	recentDowngradeWindow = 10 * time.Minute
+)
+
+// effectiveStrictModelMode 返回当前生效的严格模型模式（off / auto / strict），向下兼容旧布尔 strict_model。
+func effectiveStrictModelMode(c RuntimeConfig) string {
+	switch c.StrictModelMode {
+	case strictModeAuto:
+		return strictModeAuto
+	case strictModeStrict:
+		return strictModeStrict
+	case strictModeOff:
+		if c.StrictModel {
+			return strictModeStrict
+		}
+		return strictModeOff
+	default:
+		if c.StrictModel {
+			return strictModeStrict
+		}
+		return strictModeOff
+	}
+}
+
+// normalizeStrictModelConfig 同步 StrictModelMode 与遗留布尔字段 StrictModel。
+// 面板 PUT 传回明确的 strict_model_mode 时以它为准并回写 StrictModel。
+func normalizeStrictModelConfig(c *RuntimeConfig) {
+	if c == nil {
+		return
+	}
+	switch c.StrictModelMode {
+	case strictModeOff:
+		c.StrictModel = false
+	case strictModeAuto, strictModeStrict:
+		c.StrictModel = true
+	default:
+		if c.StrictModel {
+			c.StrictModelMode = strictModeStrict
+		} else {
+			c.StrictModelMode = strictModeOff
+		}
+	}
+}
+
 // ModelDowngradedError 表示 strict_model 开着时上游把请求静默降级了。
-// 它不是上游故障：同一个号重试只会再降级一次，所以重试循环见到它直接停。
+// 它不是上游故障：同一个号重试只会再降级一次（除非明确判定为新会话偶发抖动），所以重试循环见到它直接停。
 type ModelDowngradedError struct {
 	Requested string // 请求模型的显示名（ModelConfig.Upstream）
 	Reported  string // 服务端自报实际用的
@@ -39,8 +92,9 @@ type downgradeKey struct {
 }
 
 var (
-	downgradeMu    sync.Mutex
-	downgradeUntil = map[downgradeKey]time.Time{}
+	downgradeMu       sync.Mutex
+	downgradeUntil    = map[downgradeKey]time.Time{}
+	recentDowngradeAt = map[downgradeKey]time.Time{}
 )
 
 // quotaResetFn 查账号额度用完后的重置时间，便于测试替换。
@@ -49,34 +103,140 @@ var quotaResetFn = accountQuotaReset
 // 冷却到重置时间之后再多等一会，免得刚好卡在重置那一秒又被降级。
 const quotaResetMargin = time.Minute
 
+func noteRecentDowngrade(accountID int64, model string) {
+	if accountID <= 0 || model == "" {
+		return
+	}
+	downgradeMu.Lock()
+	recentDowngradeAt[downgradeKey{accountID, model}] = time.Now()
+	downgradeMu.Unlock()
+}
+
+func hasRecentDowngrade(accountID int64, model string) bool {
+	if accountID <= 0 || model == "" {
+		return false
+	}
+	now := time.Now()
+	downgradeMu.Lock()
+	defer downgradeMu.Unlock()
+	key := downgradeKey{accountID, model}
+	ts, ok := recentDowngradeAt[key]
+	if !ok {
+		return false
+	}
+	if now.Sub(ts) > recentDowngradeWindow {
+		delete(recentDowngradeAt, key)
+		return false
+	}
+	return true
+}
+
+func clearRecentDowngrade(accountID int64, model string) {
+	if accountID <= 0 || model == "" {
+		return
+	}
+	downgradeMu.Lock()
+	delete(recentDowngradeAt, downgradeKey{accountID, model})
+	downgradeMu.Unlock()
+}
+
+func clearAccountDowngrades(accountID int64) {
+	if accountID <= 0 {
+		return
+	}
+	downgradeMu.Lock()
+	for k := range downgradeUntil {
+		if k.accountID == accountID {
+			delete(downgradeUntil, k)
+		}
+	}
+	for k := range recentDowngradeAt {
+		if k.accountID == accountID {
+			delete(recentDowngradeAt, k)
+		}
+	}
+	downgradeMu.Unlock()
+}
+
+// latestAccountCooldownUntil 返回指定账号当前最晚的未过期冷却结束时间（unix 秒），0 表示无冷却。
+func latestAccountCooldownUntil(accountID int64) int64 {
+	if accountID <= 0 {
+		return 0
+	}
+	now := time.Now()
+	var latest time.Time
+	downgradeMu.Lock()
+	for k, until := range downgradeUntil {
+		if !until.After(now) {
+			delete(downgradeUntil, k)
+			continue
+		}
+		if k.accountID == accountID && until.After(latest) {
+			latest = until
+		}
+	}
+	downgradeMu.Unlock()
+	if latest.IsZero() {
+		return 0
+	}
+	return latest.Unix()
+}
+
 // markDowngraded 先按 strict_model_cooldown_min 冷却，再异步查一次用量（jSf9Qc）：
-// 有额度桶用完时改成冷却到它的重置时间（5 小时桶可能早于固定值，每周桶可能晚得多）；
-// 没用完或查不到就维持固定值。降级时额度还有剩余的不放宽——号没有这个档位时（免费号
-// 请求付费模型）额度一直有剩余、但每次都会降级。异步是为了不拖慢换号重试。
+//   - 有额度桶用完：改为冷却到它的重置时间 + 1 分钟；
+//   - 付费号（tier > 1）实测 5h 与周桶都仍有充足余量：判为 Google 偶发路由抖动，缩短冷却至 2 分钟，避免误锁好号 5 小时；
+//   - 免费号请求付费档或查不到用量：维持固定值。
 func markDowngraded(accountID int64, mc ModelConfig) {
 	mins := rtCfg().StrictModelCooldownMin
 	if accountID == 0 || mins <= 0 {
 		return
 	}
 	key := downgradeKey{accountID, mc.Upstream}
-	fixed := time.Now().Add(time.Duration(mins) * time.Minute)
+	now := time.Now()
+	fixed := now.Add(time.Duration(mins) * time.Minute)
 	downgradeMu.Lock()
 	downgradeUntil[key] = fixed
+	recentDowngradeAt[key] = now
 	downgradeMu.Unlock()
 
 	go func() {
+		queryAt := time.Now()
 		reset, ok := quotaResetFn(accountID)
-		if !ok {
+		if ok {
+			until := reset.Add(quotaResetMargin)
+			downgradeMu.Lock()
+			// 查的这段时间里又被标过一次（或被清掉）就不覆盖，以新的为准。
+			if cur, exists := downgradeUntil[key]; exists && cur.Equal(fixed) {
+				downgradeUntil[key] = until
+			}
+			downgradeMu.Unlock()
+			logf("[strict_model] 账号 #%d 额度已用完，%s 冷却到 %s", accountID, mc.Upstream, until.Format(time.RFC3339))
 			return
 		}
-		until := reset.Add(quotaResetMargin)
+		// 若刚拉回的新鲜快照确认是付费号且余量仍充足，说明是偶发抖动，缩短冷却避免误锁 5 小时。
+		snap := getAccountQuotaSnapshot(accountID)
+		if snap == nil || snap.Tier <= 1 || snap.FetchedAt < queryAt.Unix()-5 {
+			return
+		}
+		minCheck := rtCfg().StrictModelMinQuotaPct
+		if minCheck < 5 {
+			minCheck = 5
+		}
+		if !snap.hasSufficientQuotaAt(time.Now(), minCheck) {
+			return
+		}
+		shortUntil := time.Now().Add(downgradeJitterCooldown)
+		if shortUntil.After(fixed) {
+			return
+		}
 		downgradeMu.Lock()
-		// 查的这段时间里又被标过一次（或被清掉）就不覆盖，以新的为准。
 		if cur, exists := downgradeUntil[key]; exists && cur.Equal(fixed) {
-			downgradeUntil[key] = until
+			downgradeUntil[key] = shortUntil
 		}
 		downgradeMu.Unlock()
-		logf("[strict_model] 账号 #%d 额度已用完，%s 冷却到 %s", accountID, mc.Upstream, until.Format(time.RFC3339))
+		_, _, ratio5h, _, _ := snap.effectiveFiveHour(time.Now())
+		logf("[strict_model] 账号 #%d 实测仍有余量（5h 剩 %.0f%%），%s 判为偶发抖动、冷却缩短至 %s",
+			accountID, ratio5h*100, mc.Upstream, downgradeJitterCooldown)
 	}()
 }
 
@@ -104,18 +264,38 @@ func coolingAccounts(mc ModelConfig) (map[int64]bool, time.Duration) {
 	return out, soonest
 }
 
+// hasSufficientAlternateAccount 判断池里是否还有除 currentID 以外、未排除、未冷却且剩余额度充足的健康备号。
+func hasSufficientAlternateAccount(mc ModelConfig, currentID int64, exclude map[int64]bool) bool {
+	cooling, _ := coolingAccounts(mc)
+	minPct := rtCfg().StrictModelMinQuotaPct
+	for _, a := range accountList() {
+		if a.Status != "enabled" || a.FailCount > 0 {
+			continue
+		}
+		if a.ID == currentID || exclude[a.ID] || cooling[a.ID] {
+			continue
+		}
+		if accountHasSufficientQuota(a.ID, minPct) {
+			return true
+		}
+	}
+	return false
+}
+
 // pickAccountForModel 挑号，跳过 exclude（本次请求里已经被降级过的）和正在为 mc 冷却的号。
 // 返回的 skip 是两者合集，换号重取时要接着用它。
 //
-// 池里有号但全被跳过时报 *ModelDowngradedError，而不是返回 nil 让请求退成匿名：
-// 匿名对登录模型同样是降级，那正是开 strict_model 想避免的。
+//   - strict 模式：池里有号但全被跳过时报 *ModelDowngradedError（429），绝不退回匿名或放行降级；
+//   - auto 模式：避开冷却号挑不到时（全池已耗尽/冷却），只要还有未在本次 exclude 里的启用号，
+//     放行一个启用号继续跑（后续由 strictLineCheck 放行降级响应，不报 429 打断任务）。
 func pickAccountForModel(mc ModelConfig, exclude map[int64]bool) (*CookieAccount, map[int64]bool, error) {
 	skip := map[int64]bool{}
 	for id := range exclude {
 		skip[id] = true
 	}
+	mode := effectiveStrictModelMode(rtCfg())
 	var soonest time.Duration
-	if rtCfg().StrictModel && mc.Upstream != "" {
+	if mode != strictModeOff && mc.Upstream != "" {
 		var cooling map[int64]bool
 		cooling, soonest = coolingAccounts(mc)
 		for id := range cooling {
@@ -124,6 +304,11 @@ func pickAccountForModel(mc ModelConfig, exclude map[int64]bool) (*CookieAccount
 	}
 	if a, ok := pickCookieAccountExcept(skip); ok {
 		return a, skip, nil
+	}
+	if mode == strictModeAuto && len(skip) > len(exclude) {
+		if a, ok := pickCookieAccountExcept(exclude); ok {
+			return a, exclude, nil
+		}
 	}
 	if len(skip) > 0 && hasCookie() {
 		return nil, skip, &ModelDowngradedError{Requested: mc.Upstream, RetryAfter: soonest}
@@ -157,17 +342,80 @@ func writeModelDowngraded(w http.ResponseWriter, e *ModelDowngradedError) {
 	}})
 }
 
-// strictLineCheck 返回逐行检查降级的函数；开关关着或模型没登记 Upstream 时返回 nil。
-// 每行先过它再转发正文：显示名跟第一段正文在同一行或更早出现（2026-10-24 实测
-// 逐行看过），所以先查再发就能在第一个字出去之前掐断。
+// strictLineCheck 返回新会话默认上下文的逐行降级检查函数（保持旧签名兼容）。
 func strictLineCheck(mc ModelConfig, accountID func() int64) func(line string) error {
-	if !rtCfg().StrictModel || mc.Upstream == "" {
+	return strictLineCheckForRequest(mc, accountID, false, nil, 0)
+}
+
+// strictLineCheckForRequest 返回逐行检查降级的函数；开关关着或模型没登记 Upstream 时返回 nil。
+// 每行先过它再转发正文：显示名跟第一段正文在同一行或更早出现，先查再发即可在吐出第一个字前决定掐断或放行。
+//
+// auto 模式下在掐断前先确认是否有可切换的充足备号（或同号重试余量）：
+//   - 新会话：若当前号未确认耗尽且仍有同号重试次数，先掐断同号重试；否则仅当池里有充足备号才掐断切换，
+//     全池见底时直接放行降级响应，零浪费、不报 429；
+//   - 续接会话：若原号余量充足且为首次偶发抖动，直接放行本轮保住长会话热缓存并异步核查额度；
+//     若原号已见底或连续降级且池里有充足备号，则掐断交由上层无感迁移重建。
+func strictLineCheckForRequest(mc ModelConfig, accountID func() int64, isContinuation bool,
+	exclude map[int64]bool, sameAcctRetriesLeft int) func(line string) error {
+	mode := effectiveStrictModelMode(rtCfg())
+	if mode == strictModeOff || mc.Upstream == "" {
 		return nil
 	}
+	decidedPass := false
 	return func(line string) error {
-		if name := extractUpstreamModel(line); name != "" && modelDowngraded(mc, name) {
-			return &ModelDowngradedError{Requested: mc.Upstream, Reported: name, AccountID: accountID()}
+		if decidedPass {
+			return nil
 		}
+		name := extractUpstreamModel(line)
+		if name == "" {
+			return nil
+		}
+		aid := accountID()
+		if !modelDowngraded(mc, name) {
+			if aid > 0 {
+				clearRecentDowngrade(aid, mc.Upstream)
+			}
+			return nil
+		}
+		if mode == strictModeStrict {
+			return &ModelDowngradedError{Requested: mc.Upstream, Reported: name, AccountID: aid}
+		}
+		// auto 模式
+		if aid <= 0 {
+			decidedPass = true
+			return nil
+		}
+		if isContinuation {
+			minPct := rtCfg().StrictModelMinQuotaPct
+			low := accountQuotaKnownLowOrExhausted(aid, minPct)
+			consec := hasRecentDowngrade(aid, mc.Upstream)
+			if !low && !consec {
+				decidedPass = true
+				noteRecentDowngrade(aid, mc.Upstream)
+				refreshAccountQuotaAsync(aid, true)
+				logf("[strict_model] 账号 #%d 续接偶发降级成 %s（缓存余量仍足），放行本轮保护热缓存并核查额度", aid, name)
+				return nil
+			}
+			if hasSufficientAlternateAccount(mc, aid, exclude) {
+				return &ModelDowngradedError{Requested: mc.Upstream, Reported: name, AccountID: aid}
+			}
+			decidedPass = true
+			noteRecentDowngrade(aid, mc.Upstream)
+			refreshAccountQuotaAsync(aid, false)
+			logf("[strict_model] 账号 #%d 续接降级成 %s，但池内无余量 ≥%d%% 的备号，放行降级响应", aid, name, minPct)
+			return nil
+		}
+		// 新会话（auto 模式）
+		if sameAcctRetriesLeft > 0 && !accountQuotaKnownExhausted(aid) {
+			return &ModelDowngradedError{Requested: mc.Upstream, Reported: name, AccountID: aid}
+		}
+		if hasSufficientAlternateAccount(mc, aid, exclude) {
+			return &ModelDowngradedError{Requested: mc.Upstream, Reported: name, AccountID: aid}
+		}
+		decidedPass = true
+		noteRecentDowngrade(aid, mc.Upstream)
+		refreshAccountQuotaAsync(aid, false)
+		logf("[strict_model] 账号 #%d 降级成 %s，但池内无余量 ≥%d%% 的备号，放行降级响应", aid, name, rtCfg().StrictModelMinQuotaPct)
 		return nil
 	}
 }

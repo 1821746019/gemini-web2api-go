@@ -79,6 +79,10 @@ type RuntimeConfig struct {
 	FirefoxFingerprint bool `json:"firefox_fingerprint"`
 	// 严格模型校验（#41）：自报模型 ≠ 请求模型时换号重试，全池降级回 429。默认 false。
 	StrictModel bool `json:"strict_model"`
+	// 严格模型模式：""（兼容旧配置）/ "off" / "auto"（有充足备号才切，全池见底放行）/ "strict"（全池见底报 429）。
+	StrictModelMode string `json:"strict_model_mode"`
+	// auto 模式下触发切号所需的备号最低 5h 剩余额度百分比（0..95），默认 10。
+	StrictModelMinQuotaPct int `json:"strict_model_min_quota_pct"`
 	// 被降级的号在该模型上冷却多久（分钟），0 = 不记。默认 300（用量窗口 5 小时）。
 	StrictModelCooldownMin int `json:"strict_model_cooldown_min"`
 	// RetryOnTimeout 决定上游超时（等满 request_timeout_sec）后还重不重试（#70）。
@@ -140,6 +144,8 @@ func initRuntimeConfig() {
 		WebChannel:             cfg.WebChannel,
 		FirefoxFingerprint:     cfg.FirefoxFingerprint,
 		StrictModel:            cfg.StrictModel,
+		StrictModelMode:        cfg.StrictModelMode,
+		StrictModelMinQuotaPct: cfg.StrictModelMinQuotaPct,
 		StrictModelCooldownMin: cfg.StrictModelCooldownMin,
 		StreamKeepaliveSec:      cfg.StreamKeepaliveSec,
 		StreamIdleTimeoutSec:    cfg.StreamIdleTimeoutSec,
@@ -152,6 +158,7 @@ func initRuntimeConfig() {
 		if err := json.Unmarshal([]byte(raw), &saved); err == nil {
 			// 先换掉已下线的默认模型再校验：不然校验失败会把整份面板配置一起丢掉。
 			replaceRetiredDefault(&saved)
+			normalizeStrictModelConfig(&saved)
 			if err := validateRuntimeConfig(saved); err == nil {
 				base = saved
 			} else {
@@ -205,6 +212,7 @@ func validateRuntimeConfig(c RuntimeConfig) error {
 		{"proxy_cooldown_min", c.ProxyCooldownMin, 0, 10080},
 		{"max_prompt_bytes", c.MaxPromptBytes, 0, 10000000},
 		{"strict_model_cooldown_min", c.StrictModelCooldownMin, 0, 10080},
+		{"strict_model_min_quota_pct", c.StrictModelMinQuotaPct, 0, 95},
 		{"stream_keepalive_sec", c.StreamKeepaliveSec, 0, 300},
 		{"stream_idle_timeout_sec", c.StreamIdleTimeoutSec, 0, 600},
 		{"rotate_interval_min", c.RotateIntervalMin, 0, 1440},
@@ -224,6 +232,11 @@ func validateRuntimeConfig(c RuntimeConfig) error {
 	if c.GeminiBL == "" {
 		return fmt.Errorf("gemini_bl 不能为空")
 	}
+	switch c.StrictModelMode {
+	case "", strictModeOff, strictModeAuto, strictModeStrict:
+	default:
+		return fmt.Errorf("strict_model_mode=%q 不合法（仅支持 off / auto / strict）", c.StrictModelMode)
+	}
 	return nil
 }
 
@@ -231,6 +244,7 @@ func validateRuntimeConfig(c RuntimeConfig) error {
 func saveRuntimeConfig(next RuntimeConfig) error {
 	saveCfgMu.Lock()
 	defer saveCfgMu.Unlock()
+	normalizeStrictModelConfig(&next)
 	if err := validateRuntimeConfig(next); err != nil {
 		return err
 	}

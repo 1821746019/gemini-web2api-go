@@ -42,10 +42,12 @@ type convState struct {
 	sidecarBaseKey string            // non-empty during background sidecar passes sharing the main session head (transient, not persisted)
 	sidecarKind    hermesSidecarKind // active sidecar kind across multi-turn sidecar tool calls (transient, not persisted)
 	reqCtx         context.Context // transient per-request cancellation context; never persisted in convStore
-	reqLatest    string          // transient per-request latest turn text for prepareContextFile
-	reqHasTools  bool            // transient per-request flag to preserve tool instructions in contextFilePrompt
-	preUpstream  bool            // transient flag: true if streamGenerateConv failed before sending StreamGenerate
-	reqDeleted   bool            // transient flag: true if maybeAutoDeleteConv already scheduled deletion
+	reqLatest              string          // transient per-request latest turn text for prepareContextFile
+	reqHasTools            bool            // transient per-request flag to preserve tool instructions in contextFilePrompt
+	reqExclude             map[int64]bool  // transient per-request excluded accounts for strict_model auto decision
+	reqSameAcctRetriesLeft int             // transient per-request remaining same-account retries for fresh turns
+	preUpstream            bool            // transient flag: true if streamGenerateConv failed before sending StreamGenerate
+	reqDeleted             bool            // transient flag: true if maybeAutoDeleteConv already scheduled deletion
 }
 
 type convFlight struct {
@@ -978,6 +980,9 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 			}
 			conv.cookie = c
 		}
+	} else if conv.isLogin && conv.accountID > 0 {
+		// 多轮续接也同步刷新 last_used_at，防止刚连续跑完几十轮重会话的账号被新会话挑号器误当成最空闲。
+		touchAccountLastUsed(conv.accountID)
 	}
 
 	// 登录态每轮要带 at（XSRF）；匿名不要。
@@ -1108,7 +1113,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 	rtracker := &deltaTracker{}
 	var fabGate *toolFenceGate
 	var fabTracker *deltaTracker
-	strictCheck := strictLineCheck(mc, func() int64 { return conv.accountID })
+	strictCheck := strictLineCheckForRequest(mc, func() int64 { return conv.accountID }, conv.turn > 0, conv.reqExclude, conv.reqSameAcctRetriesLeft)
 	var lineCB func(string) error
 	if onDelta != nil || onReasoning != nil || strictCheck != nil || conv.reqHasTools {
 		lineCB = func(line string) error {
@@ -1301,6 +1306,9 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 			TTFBMs:            ttfb,
 			TotalMs:           time.Since(t0).Milliseconds(),
 			FabricatedTurnCut: fabricatedCut,
+		}
+		if conv.turn > 1 && conv.isLogin && conv.accountID > 0 && (mc.Mode == 3 || mc.Mode == 8) && !modelDowngraded(mc, result.UpstreamModel) {
+			noteAccountQuotaSpend(conv.accountID, quotaOptimisticContTurn)
 		}
 		if !fabricatedCut {
 			fetchUnrequestedMedia(mc, result, conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser)
@@ -1507,10 +1515,14 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 			conv.reqCtx = detachCtx
 			conv.reqLatest = latest
 			conv.reqHasTools = hasTools
+			conv.reqExclude = exclude
+			conv.reqSameAcctRetriesLeft = 0
 			r, e := runConversationTurn(prompt, mc, conv, pending, safeOnDelta, safeOnReasoning)
 			conv.reqCtx = nil
 			conv.reqLatest = ""
 			conv.reqHasTools = false
+			conv.reqExclude = nil
+			conv.reqSameAcctRetriesLeft = 0
 			clientMu.Lock()
 			if clientGone {
 				clientMu.Unlock()
@@ -1547,21 +1559,33 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 			}
 		}
 	} else {
-		for try := 0; try < maxCookieTries; try++ {
+		sameAcctRetries := map[int64]int{}
+		retryAccountID := int64(0)
+		for acctTries := 0; acctTries < maxCookieTries; {
 			if fresh {
 				conv = &convState{}
 				// 有 cookie 池就用登录号（能力更全），否则匿名（首轮就地拿 session cookie）。
 				// 图片必须使用登录号；挑号会更新 last_used_at，匿名优先时不预占。
 				if !anonFirstEligible(mc, len(pending) > 0) {
-					a, _, perr := pickAccountForModel(mc, exclude)
+					var a *CookieAccount
+					var perr error
+					if retryAccountID > 0 {
+						if cand := accountByID(retryAccountID); cand != nil && cand.Status == "enabled" && !exclude[cand.ID] {
+							a = cand
+						}
+						retryAccountID = 0
+					}
+					if a == nil {
+						a, _, perr = pickAccountForModel(mc, exclude)
+					}
 					if perr != nil {
 						// 换号时已经没号可挑：上一个号是取不到 XSRF，就报它，别说成降级
 						var unusable *convAccountUnusableError
-						if try > 0 && errors.As(err, &unusable) {
+						if acctTries > 0 && errors.As(err, &unusable) {
 							break
 						}
 						var last *ModelDowngradedError
-						if try > 0 && errors.As(err, &last) {
+						if acctTries > 0 && errors.As(err, &last) {
 							// 换号时已经没号可挑：报上一个号真实的降级，补上解冻时间
 							last.RetryAfter = perr.(*ModelDowngradedError).RetryAfter
 							break
@@ -1569,7 +1593,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 						return "", nil, &StreamResult{}, perr
 					}
 					if a == nil {
-						if try > 0 && (!rtCfg().FallbackAnon || modelNeedsLogin(mc)) {
+						if acctTries > 0 && (!rtCfg().FallbackAnon || modelNeedsLogin(mc)) {
 							break
 						}
 						if modelNeedsLogin(mc) {
@@ -1588,17 +1612,29 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 			if len(pending) > 0 && !conv.isLogin {
 				return "", nil, nil, &attachmentInputError{errors.New("image input needs an available Google account cookie")}
 			}
+			sameLeft := 0
+			if fresh && conv != nil && conv.accountID > 0 && effectiveStrictModelMode(rtCfg()) != strictModeOff {
+				if left := maxSameAccountDowngradeRetries - sameAcctRetries[conv.accountID]; left > 0 {
+					sameLeft = left
+				}
+			}
 			conv.reqCtx = opt.ctx
 			conv.reqLatest = latest
 			conv.reqHasTools = hasTools
+			conv.reqExclude = exclude
+			conv.reqSameAcctRetriesLeft = sameLeft
 			res, err = runConversationTurn(prompt, mc, conv, pending, onDelta, onReasoning)
 			conv.reqCtx = nil
 			conv.reqLatest = ""
 			conv.reqHasTools = false
+			conv.reqExclude = nil
+			conv.reqSameAcctRetriesLeft = 0
 			// 新会话的号取不到 XSRF（convXSRF 里已记过失败）：排除它，换下一个号。
 			var unusable *convAccountUnusableError
 			if fresh && errors.As(err, &unusable) && unusable.AccountID > 0 {
+				retryAccountID = 0
 				exclude[unusable.AccountID] = true
+				acctTries++
 				continue
 			}
 			// 续接轮次在进入上游前发现绑定账号已失效或被停用（尚未向客户端吐出任何字节）：
@@ -1627,11 +1663,67 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 				prefixLen = 0
 				parent = convState{}
 				conv = nil
+				acctTries++
 				continue
 			}
-			if !retryOnAnotherAccount(res, err, mc, exclude) || !fresh {
+			var mde *ModelDowngradedError
+			// 续接轮次原号额度见底被降级（尚未吐字）：若池里有可用备号，透明迁移到备号新建高速会话重发历史。
+			if !fresh && sidecarBaseKey == "" && mc.PinAccountID == 0 &&
+				(res == nil || (res.Emitted == "" && res.EmittedReasoning == "")) &&
+				(opt.ctx == nil || opt.ctx.Err() == nil) &&
+				errors.As(err, &mde) && mde.AccountID > 0 {
+				mode := effectiveStrictModelMode(rtCfg())
+				canMigrate := mode == strictModeStrict || (mode == strictModeAuto && hasSufficientAlternateAccount(mc, mde.AccountID, exclude))
+				if canMigrate {
+					markDowngraded(mde.AccountID, mc)
+					exclude[mde.AccountID] = true
+					fullPending, perr := collectImages(messages, "")
+					if perr != nil {
+						releaseFlight()
+						return "", nil, nil, &attachmentInputError{perr}
+					}
+					logf("[conv] 续接账号 #%d 在 %s 上被降级成 %s，自动无感迁移到池内其他充足账号重建会话",
+						mde.AccountID, mc.Upstream, mde.Reported)
+					if conv != nil {
+						maybeAutoDeleteOrphanConv(conv)
+					}
+					releaseFlight()
+					releaseFlight = func() {}
+					flight = nil
+					pending = fullPending
+					prompt, _ = messagesToPrompt(messages, tools, toolChoice)
+					latest = latestContextForFile(messages, rtCfg().MaxPromptBytes)
+					fresh = true
+					prefixLen = 0
+					parent = convState{}
+					conv = nil
+					retryAccountID = 0
+					acctTries++
+					continue
+				}
+			}
+			// 新会话在调度选中的号上遇到降级：若缓存未确认该号耗尽，先同号重试至多 2 次以过滤 Google 偶发抖动，
+			// 同时后台拉取 jSf9Qc；确认耗尽或重试仍降级后再冷却换号。
+			if fresh && (res == nil || (res.Emitted == "" && res.EmittedReasoning == "")) &&
+				(opt.ctx == nil || opt.ctx.Err() == nil) &&
+				errors.As(err, &mde) && mde.AccountID > 0 &&
+				sameAcctRetries[mde.AccountID] < maxSameAccountDowngradeRetries &&
+				!accountQuotaKnownExhausted(mde.AccountID) {
+				sameAcctRetries[mde.AccountID]++
+				retryAccountID = mde.AccountID
+				refreshAccountQuotaAsync(mde.AccountID, true)
+				if conv != nil {
+					maybeAutoDeleteOrphanConv(conv)
+				}
+				logf("[strict_model] 账号 #%d 新会话在 %s 上被降级成 %s，先同号重试 (%d/%d)",
+					mde.AccountID, mc.Upstream, mde.Reported, sameAcctRetries[mde.AccountID], maxSameAccountDowngradeRetries)
+				continue
+			}
+			retryAccountID = 0
+			if !fresh || !retryOnAnotherAccount(res, err, mc, exclude) {
 				break
 			}
+			acctTries++
 		}
 	}
 	if err != nil {

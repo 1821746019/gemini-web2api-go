@@ -621,8 +621,10 @@ func handleAdminTest(w http.ResponseWriter, r *http.Request) {
 func handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		cur := rtCfg()
+		normalizeStrictModelConfig(&cur)
 		writeJSON(w, 200, map[string]interface{}{
-			"config": rtCfg(),
+			"config": cur,
 			"models": modelNamesSorted(),
 			// 部署期配置只读展示，改这些要动 docker-compose.yml 并重启
 			"deploy": map[string]interface{}{

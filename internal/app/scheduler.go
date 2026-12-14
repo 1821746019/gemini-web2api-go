@@ -40,11 +40,16 @@ func startScheduler() {
 		// 会话保活：启动后先尽快刷一次 1PSIDTS（导入的票可能已经快到期），
 		// 之后按服务端在轮转页里指定的间隔走（实测 600 秒）。
 		rotate := time.NewTimer(firstRotateDelay)
+		// 额度快照预热 + 轻量巡检（仅刷近期活跃或跨过重置点的号，空闲不发请求）。
+		quotaWarmup := time.NewTimer(quotaBootWarmupDelay)
+		quotaTick := time.NewTicker(quotaSweepTickInterval)
 		defer hourly.Stop()
 		defer daily.Stop()
 		defer retention.Stop()
 		defer proxyReload.Stop()
 		defer rotate.Stop()
+		defer quotaWarmup.Stop()
+		defer quotaTick.Stop()
 
 		for {
 			select {
@@ -59,6 +64,10 @@ func startScheduler() {
 				loadProxies()
 			case <-rotate.C:
 				rotate.Reset(rotateAllAccounts())
+			case <-quotaWarmup.C:
+				go refreshActiveAccountQuotas(false)
+			case <-quotaTick.C:
+				go refreshActiveAccountQuotas(false)
 			case <-rotateIntervalCh:
 				if !rotate.Stop() {
 					select {
