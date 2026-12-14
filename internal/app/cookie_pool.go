@@ -201,6 +201,7 @@ func accountDelete(id int64) error {
 		resetAccountRotateCooldown(id)
 		deleteAccountQuotaSnapshot(id)
 		clearAccountDowngrades(id)
+		clearAccountThrottle(id)
 	}
 	return err
 }
@@ -582,6 +583,188 @@ func pickCookieAccountExcept(skip map[int64]bool) (*CookieAccount, bool) {
 	return &chosen, true
 }
 
+const (
+	throttle1095BaseCooldown = 2 * time.Minute
+	throttle1095MaxCooldown  = 8 * time.Minute
+	throttleStreakDecay      = 30 * time.Minute
+)
+
+type throttleState struct {
+	until  time.Time
+	streak int
+	lastAt time.Time
+}
+
+var (
+	throttleMu    sync.Mutex
+	throttleUntil = map[int64]*throttleState{}
+)
+
+// markAccountThrottled 标记账号因上游 1095（BAS_THROTTLE_OVER_LIMIT）进入阶梯限流短冷却（2m -> 4m -> 8m）。
+// 成功完成一次上游请求或超过 30 分钟未再限流时，连续计数自动清零。
+func markAccountThrottled(accountID int64) time.Duration {
+	if accountID <= 0 {
+		return 0
+	}
+	now := time.Now()
+	throttleMu.Lock()
+	defer throttleMu.Unlock()
+	st := throttleUntil[accountID]
+	if st == nil {
+		st = &throttleState{}
+		throttleUntil[accountID] = st
+	}
+	if !st.lastAt.IsZero() && now.Sub(st.lastAt) > throttleStreakDecay {
+		st.streak = 0
+	}
+	st.streak++
+	if st.streak > 3 {
+		st.streak = 3
+	}
+	dur := throttle1095BaseCooldown << (st.streak - 1)
+	if dur > throttle1095MaxCooldown {
+		dur = throttle1095MaxCooldown
+	}
+	until := now.Add(dur)
+	if until.After(st.until) {
+		st.until = until
+	}
+	st.lastAt = now
+	return dur
+}
+
+// noteAccountThrottleRecovered 在账号成功完成一次上游生成后立即清零 1095 冷却与连续计数。
+func noteAccountThrottleRecovered(accountID int64) {
+	if accountID <= 0 {
+		return
+	}
+	throttleMu.Lock()
+	delete(throttleUntil, accountID)
+	throttleMu.Unlock()
+}
+
+func accountThrottleUntil(accountID int64, now time.Time) time.Time {
+	if accountID <= 0 {
+		return time.Time{}
+	}
+	throttleMu.Lock()
+	defer throttleMu.Unlock()
+	st, ok := throttleUntil[accountID]
+	if !ok || st == nil {
+		return time.Time{}
+	}
+	if !st.until.After(now) {
+		if !st.lastAt.IsZero() && now.Sub(st.lastAt) > throttleStreakDecay {
+			delete(throttleUntil, accountID)
+		}
+		return time.Time{}
+	}
+	return st.until
+}
+
+func clearAccountThrottle(accountID int64) {
+	if accountID <= 0 {
+		return
+	}
+	throttleMu.Lock()
+	delete(throttleUntil, accountID)
+	throttleMu.Unlock()
+}
+
+func clearAccountThrottles() {
+	throttleMu.Lock()
+	throttleUntil = map[int64]*throttleState{}
+	throttleMu.Unlock()
+}
+
+// hasUnthrottledAccountExcept 只读判断池中是否还有除 excludeID 以外、启用且未处于 1095 限流冷却的账号。
+func hasUnthrottledAccountExcept(excludeID int64) bool {
+	if excludeID <= 0 {
+		return hasUnthrottledAccountExceptMap(nil)
+	}
+	return hasUnthrottledAccountExceptMap(map[int64]bool{excludeID: true})
+}
+
+func cloneIDSet(src map[int64]bool) map[int64]bool {
+	out := make(map[int64]bool, len(src))
+	for id := range src {
+		out[id] = true
+	}
+	return out
+}
+
+// effectiveCoolingForModel 返回按当前 strict_model 模式应避开的降级冷却集合。
+// auto 模式下若除 hardExclude 外的启用账号已全部处于降级冷却，则整体放开冷却集合（与 pickAccountForModel 一致）；
+// 只要还存在未硬排除且未降级的启用号，就继续避开降级冷却号，防止 1095 切号误切到已耗尽号。
+func effectiveCoolingForModel(accts []CookieAccount, mc ModelConfig, hardExclude map[int64]bool) map[int64]bool {
+	mode := effectiveStrictModelMode(rtCfg())
+	if mode == strictModeOff || mc.Upstream == "" {
+		return nil
+	}
+	cooling, _ := coolingAccounts(mc)
+	if len(cooling) == 0 {
+		return nil
+	}
+	if mode == strictModeAuto {
+		hasAnyNonCooling := false
+		for _, a := range accts {
+			if a.Status == "enabled" && !hardExclude[a.ID] && !cooling[a.ID] {
+				hasAnyNonCooling = true
+				break
+			}
+		}
+		if !hasAnyNonCooling {
+			return nil
+		}
+	}
+	return cooling
+}
+
+func eligibleAccountCountForModel(mc ModelConfig, skip, hardExclude map[int64]bool) int {
+	accts := accountList()
+	cooling := effectiveCoolingForModel(accts, mc, hardExclude)
+	n := 0
+	for _, a := range accts {
+		if a.Status != "enabled" || skip[a.ID] || cooling[a.ID] {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+func hasEligibleAccountForModel(mc ModelConfig, skip, hardExclude map[int64]bool) bool {
+	return eligibleAccountCountForModel(mc, skip, hardExclude) > 0
+}
+
+func hasUnthrottledAccountForModel(mc ModelConfig, skip, hardExclude map[int64]bool) bool {
+	accts := accountList()
+	cooling := effectiveCoolingForModel(accts, mc, hardExclude)
+	now := time.Now()
+	for _, a := range accts {
+		if a.Status != "enabled" || skip[a.ID] || cooling[a.ID] {
+			continue
+		}
+		if accountThrottleUntil(a.ID, now).IsZero() {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnthrottledAccountExceptMap(skip map[int64]bool) bool {
+	now := time.Now()
+	for _, a := range accountList() {
+		if a.Status != "enabled" || skip[a.ID] {
+			continue
+		}
+		if accountThrottleUntil(a.ID, now).IsZero() {
+			return true
+		}
+	}
+	return false
+}
+
 func selectBestAccountCandidate(cands []CookieAccount, now time.Time) CookieAccount {
 	// 1. 仅保留 fail_count 最小的一批（rows 已按 fail_count ASC 排序）
 	minFail := cands[0].FailCount
@@ -590,6 +773,17 @@ func selectBestAccountCandidate(cands []CookieAccount, now time.Time) CookieAcco
 		if a.FailCount == minFail {
 			healthy = append(healthy, a)
 		}
+	}
+
+	// 1.5 优先避开处于 1095 限流短冷却的账号（全员冷却时自动兜底不死锁）
+	var unthrottled []CookieAccount
+	for _, a := range healthy {
+		if accountThrottleUntil(a.ID, now).IsZero() {
+			unthrottled = append(unthrottled, a)
+		}
+	}
+	if len(unthrottled) > 0 {
+		healthy = unthrottled
 	}
 
 	// 2. 按额度健康度分 3 档：0=正常/无缓存，1=周余量<5%，2=已耗尽

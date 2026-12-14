@@ -455,3 +455,48 @@ func TestAnthropicSSENeverInterleavesThinkingAfterTextAndDedupReasoning(t *testi
 		t.Fatalf("late thinking after text start must not interleave into SSE stream:\n%s", body)
 	}
 }
+
+func TestDeltaTrackerIncrementalDuplicateReasoningParagraph(t *testing.T) {
+	// 1. 增量分帧到达的重复思考段：半截重复前缀先扣住，补全折叠后不失配，后续新段正常续发
+	rt := &deltaTracker{reasoning: true}
+	if d := rt.Push("Assessing stress test results"); d != "Assessing stress test results" {
+		t.Fatalf("frame 1 = %q", d)
+	}
+	if d := rt.Push("Assessing stress test results\n\n\n\nAssessing"); d != "" {
+		t.Fatalf("partial duplicate prefix must be held back, got %q", d)
+	}
+	if d := rt.Push("Assessing stress test results\n\n\n\nAssessing stress"); d != "" {
+		t.Fatalf("longer partial duplicate prefix must be held back, got %q", d)
+	}
+	if d := rt.Push("Assessing stress test results\n\n\n\nAssessing stress test results"); d != "" {
+		t.Fatalf("completed duplicate paragraph must collapse cleanly, got %q", d)
+	}
+	if d := rt.Push("Assessing stress test results\n\n\n\nAssessing stress test results\n\n\n\nDrafting report"); d != "\n\nDrafting report" {
+		t.Fatalf("new paragraph after collapsed duplicate must stream cleanly without diverging, got %q (diverged=%v)", d, rt.diverged)
+	}
+	if rt.diverged {
+		t.Fatal("reasoning deltaTracker must not diverge on incremental duplicate paragraph")
+	}
+
+	// 2. 开头碰巧重合但随后分化成新段落：前半截暂扣，一分化立刻整段发出
+	rt2 := &deltaTracker{reasoning: true}
+	if d := rt2.Push("Assessing stress test results"); d != "Assessing stress test results" {
+		t.Fatalf("rt2 frame 1 = %q", d)
+	}
+	if d := rt2.Push("Assessing stress test results\n\nAssessing"); d != "" {
+		t.Fatalf("rt2 ambiguous prefix should hold, got %q", d)
+	}
+	if d := rt2.Push("Assessing stress test results\n\nAssessing new edge cases"); d != "\n\nAssessing new edge cases" {
+		t.Fatalf("rt2 diverged paragraph should flush immediately, got %q", d)
+	}
+
+	// 3. 若整条思考确实以较短前缀段落收尾，流结束时由 remainingOf 补发
+	rt3 := &deltaTracker{reasoning: true}
+	rawFinal := "Alpha beta\n\nAlpha"
+	if d := rt3.Push(rawFinal); d != "Alpha beta" {
+		t.Fatalf("rt3 streaming frame = %q", d)
+	}
+	if rem := remainingOf(cleanGeminiReasoning(rawFinal), rt3.emitted); rem != "\n\nAlpha" {
+		t.Fatalf("remainingOf must flush trailing prefix paragraph at EOF, got %q", rem)
+	}
+}

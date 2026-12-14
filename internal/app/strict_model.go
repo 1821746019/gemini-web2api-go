@@ -173,6 +173,9 @@ func latestAccountCooldownUntil(accountID int64) int64 {
 		}
 	}
 	downgradeMu.Unlock()
+	if tu := accountThrottleUntil(accountID, now); tu.After(latest) {
+		latest = tu
+	}
 	if latest.IsZero() {
 		return 0
 	}

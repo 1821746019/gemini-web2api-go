@@ -1188,7 +1188,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 			}
 		}
 		conv.preUpstream = false
-		statusCode, raw, ttfb, setCookie, err := doGeminiRequestCtx(ctx, endpoint, body, geminiHeaders, proxyURL, lineCB)
+		statusCode, raw, ttfb, setCookie, err := doGeminiRequestFn(ctx, endpoint, body, geminiHeaders, proxyURL, lineCB)
 		if len(setCookie) > 0 && conv.cookie != "" {
 			if merged := mergeSetCookie(conv.cookie, setCookie); merged != conv.cookie {
 				conv.cookie = merged
@@ -1252,8 +1252,10 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 				lastErr = ctx.Err()
 				break
 			}
-			// 出错话术跟出口无关，不记进代理健康度
-			if pickedOK && !errors.Is(err, errUpstreamFailureReply) {
+			// 出错话术与 1095 账号级限流都跟代理出口无关，不记进代理健康度（避免误熔断健康代理）
+			var eceCheck *emptyContentFrameError
+			is1095 := errors.As(lastErr, &eceCheck) && eceCheck.Code == "1095"
+			if pickedOK && !errors.Is(err, errUpstreamFailureReply) && !is1095 {
 				recordProxyResult(p.ID, false, lastErr.Error())
 			}
 			if tracker.emitted != "" || rtracker.emitted != "" {
@@ -1263,8 +1265,22 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 				logf("上游超时，retry_on_timeout 关着，不再重试: %v", err)
 				break
 			}
+			var ece *emptyContentFrameError
+			// 1095（BAS_THROTTLE_OVER_LIMIT）统一交由外层 callGeminiConv 在释放出口 slot 后执行分层退避或快速切号，
+			// 避免占着并发槽位做长退避或在已限流号上 2s 间隔无效连撞。
+			// Hermes 后台 sidecar 遇到 1095 同样立刻止损：标 preUpstream=true 保住主会话 c_main、记账号冷却并释放槽位。
+			if errors.As(lastErr, &ece) && ece.Code == "1095" && (mc.PinAccountID == 0 || conv.sidecarBaseKey != "") {
+				if attempt == 0 && !branched {
+					conv.preUpstream = true
+				}
+				if conv.sidecarBaseKey != "" {
+					dur := markAccountThrottled(conv.accountID)
+					logf("[conv] 后台 sidecar 账号 #%d 触发 1095 限流（冷却 %s），立即止损并保留主会话 %s",
+						conv.accountID, dur, conv.cid)
+				}
+				break
+			}
 			if attempt < attempts-1 {
-				var ece *emptyContentFrameError
 				if errors.Is(err, errUpstreamFailureReply) || errors.As(lastErr, &ece) {
 					logf("retry %d/%d: %v", attempt+1, attempts, lastErr)
 				}
@@ -1308,6 +1324,9 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 		conv.turn++
 		if pickedOK {
 			recordProxyResult(p.ID, true, "")
+		}
+		if conv.isLogin && conv.accountID > 0 {
+			noteAccountThrottleRecovered(conv.accountID)
 		}
 		result := &StreamResult{
 			Emitted:           tracker.emitted,
@@ -1566,10 +1585,40 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 			}
 		}
 	} else {
+		hardExclude := cloneIDSet(exclude)
 		sameAcctRetries := map[int64]int{}
 		passThroughRetried := map[int64]bool{}
+		sameThrottleRetries := 0
+		poolThrottleRetries := 0
+		totalThrottleSleeps := 0
 		retryAccountID := int64(0)
-		for acctTries := 0; acctTries < maxCookieTries; {
+		nonThrottleTries := 0
+		waveTries := 0
+		had1095InWave := false
+		totalAttempts := 0
+		usedLoginAccount := !fresh && conv != nil && conv.accountID > 0
+		tryWavePoolBackoff := func() (bool, error) {
+			if !had1095InWave || poolThrottleRetries >= len(throttleAllPoolBackoffs) || totalThrottleSleeps >= 3 {
+				return false, nil
+			}
+			if hasEligibleAccountForModel(mc, exclude, hardExclude) || !hasEligibleAccountForModel(mc, hardExclude, hardExclude) {
+				return false, nil
+			}
+			wait := jitteredThrottleWait(throttleAllPoolBackoffs[poolThrottleRetries])
+			poolThrottleRetries++
+			totalThrottleSleeps++
+			logf("[conv] 其余备号不可用且前序账号触发 1095 限流，释放出口等待 %s 后重试 (%d/%d)",
+				wait.Round(100*time.Millisecond), poolThrottleRetries, len(throttleAllPoolBackoffs))
+			if !throttleSleepFn(opt.ctx, wait) {
+				return false, opt.ctx.Err()
+			}
+			exclude = cloneIDSet(hardExclude)
+			retryAccountID = 0
+			waveTries = 0
+			had1095InWave = false
+			return true, nil
+		}
+		for nonThrottleTries < maxCookieTries {
 			if fresh {
 				conv = &convState{}
 				// 有 cookie 池就用登录号（能力更全），否则匿名（首轮就地拿 session cookie）。
@@ -1587,21 +1636,28 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 						a, _, perr = pickAccountForModel(mc, exclude)
 					}
 					if perr != nil {
-						// 换号时已经没号可挑：上一个号是取不到 XSRF，就报它，别说成降级
+						// 换号时已经没号可挑：上一个号是取不到 XSRF 或空内容帧，就报它，别说成降级
 						var unusable *convAccountUnusableError
-						if acctTries > 0 && errors.As(err, &unusable) {
+						if totalAttempts > 0 && errors.As(err, &unusable) {
+							break
+						}
+						var prevECE *emptyContentFrameError
+						if totalAttempts > 0 && errors.As(err, &prevECE) {
 							break
 						}
 						var last *ModelDowngradedError
-						if acctTries > 0 && errors.As(err, &last) {
+						if totalAttempts > 0 && errors.As(err, &last) {
 							// 换号时已经没号可挑：报上一个号真实的降级，补上解冻时间
-							last.RetryAfter = perr.(*ModelDowngradedError).RetryAfter
+							var mdePerr *ModelDowngradedError
+							if errors.As(perr, &mdePerr) {
+								last.RetryAfter = mdePerr.RetryAfter
+							}
 							break
 						}
 						return "", nil, &StreamResult{}, perr
 					}
 					if a == nil {
-						if acctTries > 0 && (!rtCfg().FallbackAnon || modelNeedsLogin(mc)) {
+						if usedLoginAccount && (!rtCfg().FallbackAnon || modelNeedsLogin(mc)) {
 							break
 						}
 						if modelNeedsLogin(mc) {
@@ -1614,6 +1670,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 						conv.accountID = a.ID
 						conv.authuser = a.AuthUser
 						conv.proxyID = a.ProxyID
+						usedLoginAccount = true
 					}
 				}
 			}
@@ -1643,6 +1700,10 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 			conv.reqExclude = exclude
 			conv.reqSameAcctRetriesLeft = sameLeft
 			res, err = runConversationTurn(prompt, mc, conv, pending, onDelta, onReasoning)
+			totalAttempts++
+			if conv != nil && conv.accountID > 0 {
+				usedLoginAccount = true
+			}
 			conv.reqCtx = nil
 			conv.reqLatest = ""
 			conv.reqHasTools = false
@@ -1656,7 +1717,14 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 			if fresh && errors.As(err, &unusable) && unusable.AccountID > 0 {
 				retryAccountID = 0
 				exclude[unusable.AccountID] = true
-				acctTries++
+				hardExclude[unusable.AccountID] = true
+				if ok, serr := tryWavePoolBackoff(); serr != nil {
+					err = serr
+					break
+				} else if ok {
+					continue
+				}
+				nonThrottleTries++
 				continue
 			}
 			// 续接轮次在进入上游前发现绑定账号已失效或被停用（尚未向客户端吐出任何字节）：
@@ -1668,6 +1736,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 				(xsrfErrBlamesCookie(unusable.Err) || errors.Is(err, errConvAccountDisabled)) {
 				if unusable.AccountID > 0 {
 					exclude[unusable.AccountID] = true
+					hardExclude[unusable.AccountID] = true
 				}
 				fullPending, perr := collectImages(messages, "")
 				if perr != nil {
@@ -1685,7 +1754,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 				prefixLen = 0
 				parent = convState{}
 				conv = nil
-				acctTries++
+				nonThrottleTries++
 				continue
 			}
 			var mde *ModelDowngradedError
@@ -1699,6 +1768,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 				if canMigrate {
 					markDowngraded(mde.AccountID, mc)
 					exclude[mde.AccountID] = true
+					hardExclude[mde.AccountID] = true
 					fullPending, perr := collectImages(messages, "")
 					if perr != nil {
 						releaseFlight()
@@ -1720,7 +1790,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 					parent = convState{}
 					conv = nil
 					retryAccountID = 0
-					acctTries++
+					nonThrottleTries++
 					continue
 				}
 			}
@@ -1757,22 +1827,186 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 			}
 			var ece *emptyContentFrameError
 			// 上游返回空内容帧（如 215B BardErrorInfo 拒绝帧）且尚未吐出任何内容：
-			//   - 续接轮次：若池内有其它启用账号，排除原号并无感重建会话；单号池则重建新会话自愈失效 cid。
-			//   - 新会话：若池内有其它启用账号，立即排除该号并在同一请求内切号重试，避免连续 502。
+			//
+			// 当 code == "1095"（BAS_THROTTLE_OVER_LIMIT，账号级短窗限流）时采用四层策略（此时已释放出口 slot）：
+			//   1. 新会话首轮且有未限流备号：0 等待挂阶梯冷却并立即切号；
+			//   2. 热续接（!fresh 且 !parent.archived）：
+			//      - 大上下文（usedContextFile 或历史 >= MaxPromptBytes）或无未限流备号：同号退避重试 2 次（~10s → ~20s）；
+			//      - 轻上下文且有未限流备号：同号短等 1 次（~8s）；
+			//      仍 1095 再挂阶梯冷却并无感迁移到健康备号（单号池或匿名续接不再原地重建）；
+			//   3. 归档分支（!fresh 且 parent.archived）：有未限流备号立即切号重建，否则释放出口做全池退避重建；
+			//   4. 全池账号均在限流 / 单号池首轮 / 匿名首轮：释放出口退避重试（~10s → ~20s），给滑动窗回血时间。
 			if sidecarBaseKey == "" && mc.PinAccountID == 0 &&
 				(res == nil || (res.Emitted == "" && res.EmittedReasoning == "")) &&
 				(opt.ctx == nil || opt.ctx.Err() == nil) &&
 				errors.As(err, &ece) {
-				if !fresh {
-					nextExclude := map[int64]bool{}
-					for id := range exclude {
-						nextExclude[id] = true
+				if ece.Code == "1095" {
+					if !fresh {
+						if !parent.archived {
+							// 热续接先按上下文重量在释放出口后做同号退避重试，保护大上下文热缓存避免冷启动连锁 1095。
+							schedule := throttleHeavyContBackoffs
+							heavy := isHeavyConvForThrottle(conv, messages)
+							probeSkip := cloneIDSet(exclude)
+							if ece.AccountID > 0 {
+								probeSkip[ece.AccountID] = true
+							}
+							if !heavy && ece.AccountID > 0 && hasUnthrottledAccountForModel(mc, probeSkip, hardExclude) {
+								schedule = throttleLightContBackoffs
+							}
+							if sameThrottleRetries < len(schedule) {
+								wait := jitteredThrottleWait(schedule[sameThrottleRetries])
+								sameThrottleRetries++
+								totalThrottleSleeps++
+								logf("[conv] 账号 #%d 热续接触发 1095 限流（heavy=%v），释放出口等待 %s 后同号重试 (%d/%d)",
+									ece.AccountID, heavy, wait.Round(100*time.Millisecond), sameThrottleRetries, len(schedule))
+								if !throttleSleepFn(opt.ctx, wait) {
+									err = opt.ctx.Err()
+									break
+								}
+								continue
+							}
+							dur := markAccountThrottled(ece.AccountID)
+							nextExclude := cloneIDSet(exclude)
+							if ece.AccountID > 0 {
+								nextExclude[ece.AccountID] = true
+							}
+							// 单号池、匿名续接或无其他可用号：同号已做完完整 10s+20s 退避，不再做无意义原地重建。
+							if ece.AccountID == 0 || !hasEligibleAccountForModel(mc, nextExclude, hardExclude) {
+								break
+							}
+							exclude[ece.AccountID] = true
+							fullPending, perr := collectImages(messages, "")
+							if perr != nil {
+								releaseFlight()
+								return "", nil, nil, &attachmentInputError{perr}
+							}
+							logf("[conv] 续接账号 #%d 退避后仍触发 1095 限流（冷却 %s），自动切换健康账号重建会话", ece.AccountID, dur)
+							releaseFlight()
+							releaseFlight = func() {}
+							flight = nil
+							if conv != nil {
+								maybeAutoDeleteOrphanConv(conv)
+							}
+							pending = fullPending
+							prompt, _ = messagesToPrompt(messages, tools, toolChoice)
+							latest = latestContextForFile(messages, rtCfg().MaxPromptBytes)
+							fresh = true
+							prefixLen = 0
+							parent = convState{}
+							conv = nil
+							sameThrottleRetries = 0
+							retryAccountID = 0
+							had1095InWave = true
+							waveTries++
+							continue
+						}
+						// 归档分支（parent.archived）撞 1095：有未限流备号则 0 等待切号重建；
+						// 单号池或全池限流则回退为新会话并走全池退避（~10s -> ~20s），避免 0 重试直接 502。
+						dur := markAccountThrottled(ece.AccountID)
+						nextExclude := cloneIDSet(exclude)
+						if ece.AccountID > 0 {
+							nextExclude[ece.AccountID] = true
+						}
+						fullPending, perr := collectImages(messages, "")
+						if perr != nil {
+							releaseFlight()
+							return "", nil, nil, &attachmentInputError{perr}
+						}
+						releaseFlight()
+						releaseFlight = func() {}
+						flight = nil
+						if conv != nil {
+							maybeAutoDeleteOrphanConv(conv)
+						}
+						pending = fullPending
+						prompt, _ = messagesToPrompt(messages, tools, toolChoice)
+						latest = latestContextForFile(messages, rtCfg().MaxPromptBytes)
+						fresh = true
+						prefixLen = 0
+						parent = convState{}
+						conv = nil
+						sameThrottleRetries = 0
+						retryAccountID = 0
+						if ece.AccountID > 0 && hasUnthrottledAccountForModel(mc, nextExclude, hardExclude) {
+							exclude[ece.AccountID] = true
+							had1095InWave = true
+							logf("[conv] 归档分支账号 #%d 触发 1095 限流（冷却 %s），立即切换备号重建会话", ece.AccountID, dur)
+							waveTries++
+							continue
+						}
+						if poolThrottleRetries < len(throttleAllPoolBackoffs) && totalThrottleSleeps < 3 {
+							wait := jitteredThrottleWait(throttleAllPoolBackoffs[poolThrottleRetries])
+							poolThrottleRetries++
+							totalThrottleSleeps++
+							logf("[conv] 归档分支账号 #%d 触发 1095 限流且无未限流备号，释放出口等待 %s 后重建会话 (%d/%d)",
+								ece.AccountID, wait.Round(100*time.Millisecond), poolThrottleRetries, len(throttleAllPoolBackoffs))
+							if !throttleSleepFn(opt.ctx, wait) {
+								err = opt.ctx.Err()
+								break
+							}
+							exclude = cloneIDSet(hardExclude)
+							waveTries = 0
+							had1095InWave = false
+							continue
+						}
+						break
 					}
+					// 新会话首轮 1095：有未限流备号则 0 等待直接切号；全池限流则释放出口退避重试。
+					dur := markAccountThrottled(ece.AccountID)
+					nextExclude := cloneIDSet(exclude)
+					if ece.AccountID > 0 {
+						nextExclude[ece.AccountID] = true
+					}
+					if conv != nil {
+						maybeAutoDeleteOrphanConv(conv)
+					}
+					waveCap := eligibleAccountCountForModel(mc, hardExclude, hardExclude)
+					if waveCap < maxCookieTries {
+						waveCap = maxCookieTries
+					}
+					if waveCap > maxThrottleWaveAccounts {
+						waveCap = maxThrottleWaveAccounts
+					}
+					canTryNext := ece.AccountID > 0 && waveTries+1 < waveCap && hasUnthrottledAccountForModel(mc, nextExclude, hardExclude)
+					if !canTryNext && ece.AccountID > 0 && poolThrottleRetries > 0 && waveTries+1 < waveCap {
+						canTryNext = hasEligibleAccountForModel(mc, nextExclude, hardExclude)
+					}
+					if canTryNext {
+						exclude[ece.AccountID] = true
+						had1095InWave = true
+						logf("[conv] 账号 #%d 首轮触发 1095 限流（冷却 %s），立即切换备号重试", ece.AccountID, dur)
+						retryAccountID = 0
+						waveTries++
+						continue
+					}
+					if poolThrottleRetries < len(throttleAllPoolBackoffs) && totalThrottleSleeps < 3 {
+						wait := jitteredThrottleWait(throttleAllPoolBackoffs[poolThrottleRetries])
+						poolThrottleRetries++
+						totalThrottleSleeps++
+						logf("[conv] 全池账号均触发 1095 限流，释放出口等待 %s 后重试 (%d/%d)",
+							wait.Round(100*time.Millisecond), poolThrottleRetries, len(throttleAllPoolBackoffs))
+						if !throttleSleepFn(opt.ctx, wait) {
+							err = opt.ctx.Err()
+							break
+						}
+						exclude = cloneIDSet(hardExclude)
+						retryAccountID = 0
+						waveTries = 0
+						had1095InWave = false
+						continue
+					}
+					break
+				}
+				if !fresh {
+					nextExclude := cloneIDSet(exclude)
 					switched := false
 					if ece.AccountID > 0 {
 						nextExclude[ece.AccountID] = true
-						if hasEnabledAccountExcept(nextExclude) {
+						nextHard := cloneIDSet(hardExclude)
+						nextHard[ece.AccountID] = true
+						if hasEligibleAccountForModel(mc, nextExclude, nextHard) {
 							exclude[ece.AccountID] = true
+							hardExclude[ece.AccountID] = true
 							switched = true
 						}
 					}
@@ -1800,22 +2034,34 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 					parent = convState{}
 					conv = nil
 					retryAccountID = 0
-					acctTries++
+					nonThrottleTries++
 					continue
 				}
 				if ece.AccountID > 0 {
-					nextExclude := map[int64]bool{ece.AccountID: true}
-					for id := range exclude {
-						nextExclude[id] = true
-					}
-					if hasEnabledAccountExcept(nextExclude) {
+					nextExclude := cloneIDSet(exclude)
+					nextExclude[ece.AccountID] = true
+					nextHard := cloneIDSet(hardExclude)
+					nextHard[ece.AccountID] = true
+					if hasEligibleAccountForModel(mc, nextExclude, nextHard) {
 						exclude[ece.AccountID] = true
+						hardExclude[ece.AccountID] = true
 						if conv != nil {
 							maybeAutoDeleteOrphanConv(conv)
 						}
 						logf("[conv] 账号 #%d 首轮收到空内容帧（%v），排除本轮并切换其他账号重试", ece.AccountID, ece)
 						retryAccountID = 0
-						acctTries++
+						nonThrottleTries++
+						continue
+					}
+					exclude[ece.AccountID] = true
+					hardExclude[ece.AccountID] = true
+					if conv != nil {
+						maybeAutoDeleteOrphanConv(conv)
+					}
+					if ok, serr := tryWavePoolBackoff(); serr != nil {
+						err = serr
+						break
+					} else if ok {
 						continue
 					}
 				}
@@ -1824,7 +2070,16 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 			if !fresh || !retryOnAnotherAccount(res, err, mc, exclude) {
 				break
 			}
-			acctTries++
+			if errors.As(err, &mde) && mde.AccountID > 0 {
+				hardExclude[mde.AccountID] = true
+			}
+			if ok, serr := tryWavePoolBackoff(); serr != nil {
+				err = serr
+				break
+			} else if ok {
+				continue
+			}
+			nonThrottleTries++
 		}
 	}
 	if err != nil {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -357,6 +358,8 @@ type StreamResult struct {
 	// 排查"加了 cookie 就大面积失败"时，最需要知道的正是失败那条用的哪个号。
 	AccountID    int64
 	AccountLabel string
+	// FailedAccountIDs 记录本次单轮尝试内部因 XSRF 失效而被跳过的账号，供外层同步加入硬排除集合。
+	FailedAccountIDs []int64
 	// Conversation ids of this turn (cid, rid, rcid), so a caller can continue it.
 	ConvCID, ConvRID, ConvRCID string
 	TTFBMs                     int64
@@ -441,7 +444,10 @@ func acquireSlot(preferProxyID int64) (Proxy, bool, error) {
 
 // 一个请求最多试几个 cookie。池子大时挨个试到底会让失败请求拖很久，
 // 而连试 3 个都不行基本说明是池子整体的问题，不是撞上个别坏号。
-const maxCookieTries = 3
+const (
+	maxCookieTries          = 3
+	maxThrottleWaveAccounts = 32
+)
 
 // releaseSlot 释放占用。proxyID=0 表示直连。
 func releaseSlot(proxyID int64) {
@@ -491,7 +497,7 @@ func trimUnstableTrailingLink(s string) string {
 func (d *deltaTracker) Push(fullText string) string {
 	var safe string
 	if d.reasoning {
-		safe = cleanGeminiReasoning(fullText)
+		safe = trimTrailingDuplicateReasoningPrefix(cleanGeminiReasoning(fullText))
 	} else {
 		safe = trimUnstableTrailingLink(cleanGeminiText(fullText))
 	}
@@ -671,6 +677,9 @@ type emptyContentFrameError struct {
 }
 
 func (e *emptyContentFrameError) Error() string {
+	if e.Code == "1095" {
+		return fmt.Sprintf("账号触发上游限流（code=1095 BAS_THROTTLE_OVER_LIMIT，raw %d 字节）", e.RawLen)
+	}
 	codePart := ""
 	if e.Code != "" {
 		codePart = ", code=" + e.Code
@@ -682,9 +691,67 @@ func (e *emptyContentFrameError) Error() string {
 }
 
 var (
-	bardErrorInfoCodeRe = regexp.MustCompile(`BardErrorInfo"\s*,\s*\[(\d+)`)
-	multiBlankLineRe    = regexp.MustCompile(`\n{2,}`)
+	bardErrorInfoCodeRe       = regexp.MustCompile(`BardErrorInfo"\s*,\s*\[(\d+)`)
+	multiBlankLineRe          = regexp.MustCompile(`\n{2,}`)
+	throttleHeavyContBackoffs = []time.Duration{10 * time.Second, 20 * time.Second}
+	throttleLightContBackoffs = []time.Duration{8 * time.Second}
+	throttleAllPoolBackoffs   = []time.Duration{10 * time.Second, 20 * time.Second}
+	throttleJitterRand        = func() float64 { return rand.Float64() }
+	throttleSleepFn           = sleepWithCtx
+	streamGenerateOnceFn      = streamGenerateOnceWithRetryCtx
+	doGeminiRequestFn         = doGeminiRequestCtx
 )
+
+// jitteredThrottleWait 为退避时长增加 ±25% 随机抖动，防止并行请求同毫秒醒来引发惊群踩踏。
+func jitteredThrottleWait(base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	r := throttleJitterRand()
+	if r < 0 {
+		r = 0
+	} else if r >= 1 {
+		r = 0.999999
+	}
+	return time.Duration(float64(base) * (0.75 + 0.50*r))
+}
+
+func approxConversationBytes(messages []map[string]interface{}) int {
+	total := 0
+	for _, m := range messages {
+		switch c := m["content"].(type) {
+		case string:
+			total += len(c)
+		case []interface{}:
+			for _, raw := range c {
+				if part, ok := raw.(map[string]interface{}); ok {
+					total += len(getStr(part, "text"))
+				}
+			}
+		}
+		if tcs, ok := m["tool_calls"].([]interface{}); ok {
+			for _, raw := range tcs {
+				if tc, ok := raw.(map[string]interface{}); ok {
+					if fn, ok := tc["function"].(map[string]interface{}); ok {
+						total += len(getStr(fn, "name")) + len(getStr(fn, "arguments"))
+					}
+				}
+			}
+		}
+	}
+	return total
+}
+
+func isHeavyConvForThrottle(conv *convState, messages []map[string]interface{}) bool {
+	if conv != nil && conv.usedContextFile {
+		return true
+	}
+	budget := rtCfg().MaxPromptBytes
+	if budget <= 0 {
+		budget = 128000
+	}
+	return approxConversationBytes(messages) >= budget
+}
 
 func extractBardErrorCode(raw string) string {
 	if m := bardErrorInfoCodeRe.FindStringSubmatch(raw); len(m) == 2 {
@@ -717,47 +784,101 @@ func cleanGeminiReasoning(text string) string {
 	return strings.Join(out, "\n\n")
 }
 
+// trimTrailingDuplicateReasoningPrefix 扣住帧尾尚未写完、且是前一段前缀的思考段落：
+// Gemini 4 Neon 流式追加重复思考段（如 "\n\n\n\nAssessing ..."）时可能跨多帧吐出，
+// 半截重复段若先发出去，下一帧补全并被 cleanGeminiReasoning 折叠后会导致前缀永久失配。
+// 若该段后续分化成新内容会立刻放行；若整条思考真以此段结尾，由流结束时的 remainingOf 补发。
+func trimTrailingDuplicateReasoningPrefix(cleaned string) string {
+	idx := strings.LastIndex(cleaned, "\n\n")
+	if idx < 0 {
+		return cleaned
+	}
+	before := cleaned[:idx]
+	last := cleaned[idx+2:]
+	if last == "" {
+		return before
+	}
+	prev := before
+	if prevIdx := strings.LastIndex(before, "\n\n"); prevIdx >= 0 {
+		prev = before[prevIdx+2:]
+	}
+	if strings.HasPrefix(prev, last) {
+		return before
+	}
+	return cleaned
+}
+
 func streamGenerateWithFilesCtx(ctx context.Context, prompt, latest string, mc ModelConfig, pending []pendingUpload,
 	onDelta, onReasoning func(string)) (*StreamResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	// strict_model 换号：被降级的号若缓存未确认耗尽，先同号最多重试 2 次过滤偶发抖动；
-	// 确认耗尽或仍降级时记冷却并排除，换下一个号重来。上限跟 XSRF 换号一样是 maxCookieTries。
+	// 确认耗尽或仍降级时记冷却并排除，换下一个号重来。非 1095 换号上限是 maxCookieTries，
+	// 1095 限流则按波次扫完池内可用号后再做全池退避，避免 4+ 账号池饿死后面的健康号。
 	exclude := map[int64]bool{}
+	hardExclude := map[int64]bool{}
 	sameAcctRetries := map[int64]int{}
 	passThroughRetried := map[int64]bool{}
 	retryAccountID := int64(0)
+	poolThrottleRetries := 0
+	nonThrottleTries := 0
+	waveTries := 0
+	had1095InWave := false
+	totalAttempts := 0
+	usedLoginAccount := false
 	var res *StreamResult
 	var err error
-	for acctTries := 0; acctTries < maxCookieTries; {
-		sameLeft := 0
-		if mc.PinAccountID == 0 && effectiveStrictModelMode(rtCfg()) != strictModeOff {
-			if retryAccountID > 0 {
-				if !isAccountCoolingForModel(retryAccountID, mc) {
-					if left := maxSameAccountDowngradeRetries - sameAcctRetries[retryAccountID]; left > 0 {
-						sameLeft = left
-					}
-				}
-			} else {
-				sameLeft = maxSameAccountDowngradeRetries
-			}
+	tryWavePoolBackoff := func() (bool, error) {
+		if !had1095InWave || poolThrottleRetries >= len(throttleAllPoolBackoffs) {
+			return false, nil
 		}
-		next, nextErr := streamGenerateOnceWithRetryCtx(ctx, prompt, latest, mc, pending, onDelta, onReasoning, exclude, retryAccountID, sameLeft)
+		if hasEligibleAccountForModel(mc, exclude, hardExclude) || !hasEligibleAccountForModel(mc, hardExclude, hardExclude) {
+			return false, nil
+		}
+		wait := jitteredThrottleWait(throttleAllPoolBackoffs[poolThrottleRetries])
+		poolThrottleRetries++
+		logf("[cookie] 其余备号不可用且前序账号触发 1095 限流，释放出口等待 %s 后重试 (%d/%d)",
+			wait.Round(100*time.Millisecond), poolThrottleRetries, len(throttleAllPoolBackoffs))
+		if !throttleSleepFn(ctx, wait) {
+			return false, ctx.Err()
+		}
+		exclude = cloneIDSet(hardExclude)
+		waveTries = 0
+		had1095InWave = false
+		return true, nil
+	}
+	for nonThrottleTries < maxCookieTries {
+		next, nextErr := streamGenerateOnceFn(ctx, prompt, latest, mc, pending, onDelta, onReasoning, exclude, retryAccountID, sameAcctRetries)
 		retryAccountID = 0
+		if ctx.Err() != nil {
+			return next, ctx.Err()
+		}
 		var exhausted *ModelDowngradedError
-		if acctTries > 0 && errors.As(nextErr, &exhausted) && exhausted.Reported == "" {
-			// 换号时已经没号可挑：报上一个号真实的降级（带自报模型名），补上解冻时间
+		if totalAttempts > 0 && errors.As(nextErr, &exhausted) && exhausted.Reported == "" {
+			// 换号时已经没号可挑：报上一个号真实的错误（若是降级则补上解冻时间）
 			var last *ModelDowngradedError
 			if errors.As(err, &last) {
 				last.RetryAfter = exhausted.RetryAfter
 			}
 			return res, err
 		}
-		if acctTries > 0 && next != nil && next.AccountID == 0 && (!rtCfg().FallbackAnon || modelNeedsLogin(mc)) {
+		if usedLoginAccount && next != nil && next.AccountID == 0 && (!rtCfg().FallbackAnon || modelNeedsLogin(mc)) {
 			return res, err
 		}
 		res, err = next, nextErr
+		totalAttempts++
+		if res != nil {
+			if res.AccountID > 0 {
+				usedLoginAccount = true
+			}
+			for _, fid := range res.FailedAccountIDs {
+				if fid > 0 {
+					exclude[fid] = true
+					hardExclude[fid] = true
+				}
+			}
+		}
 		if ctx.Err() != nil {
 			return res, err
 		}
@@ -785,22 +906,92 @@ func streamGenerateWithFilesCtx(ctx context.Context, prompt, latest string, mc M
 		}
 		var ece *emptyContentFrameError
 		if mc.PinAccountID == 0 && (res == nil || (res.Emitted == "" && res.EmittedReasoning == "")) &&
-			errors.As(err, &ece) && ece.AccountID > 0 {
-			nextExclude := map[int64]bool{ece.AccountID: true}
-			for id := range exclude {
-				nextExclude[id] = true
+			errors.As(err, &ece) {
+			if ece.Code == "1095" {
+				if ece.AccountID > 0 {
+					dur := markAccountThrottled(ece.AccountID)
+					nextExclude := cloneIDSet(exclude)
+					nextExclude[ece.AccountID] = true
+					waveCap := eligibleAccountCountForModel(mc, hardExclude, hardExclude)
+					if waveCap < maxCookieTries {
+						waveCap = maxCookieTries
+					}
+					if waveCap > maxThrottleWaveAccounts {
+						waveCap = maxThrottleWaveAccounts
+					}
+					canTryNext := waveTries+1 < waveCap && hasUnthrottledAccountForModel(mc, nextExclude, hardExclude)
+					if !canTryNext && poolThrottleRetries > 0 && waveTries+1 < waveCap {
+						canTryNext = hasEligibleAccountForModel(mc, nextExclude, hardExclude)
+					}
+					if canTryNext {
+						exclude[ece.AccountID] = true
+						had1095InWave = true
+						logf("[cookie] 账号 #%d 触发 1095 限流（冷却 %s），立即切换其他备号重试", ece.AccountID, dur)
+						waveTries++
+						continue
+					}
+				}
+				if poolThrottleRetries < len(throttleAllPoolBackoffs) {
+					wait := jitteredThrottleWait(throttleAllPoolBackoffs[poolThrottleRetries])
+					poolThrottleRetries++
+					if ece.AccountID > 0 {
+						logf("[cookie] 全池账号均触发 1095 限流，释放出口等待 %s 后重试 (%d/%d)",
+							wait.Round(100*time.Millisecond), poolThrottleRetries, len(throttleAllPoolBackoffs))
+					} else {
+						logf("[cookie] 匿名请求触发 1095 限流，释放出口等待 %s 后重试 (%d/%d)",
+							wait.Round(100*time.Millisecond), poolThrottleRetries, len(throttleAllPoolBackoffs))
+					}
+					if !throttleSleepFn(ctx, wait) {
+						return res, ctx.Err()
+					}
+					exclude = cloneIDSet(hardExclude)
+					waveTries = 0
+					had1095InWave = false
+					continue
+				}
+				return res, err
 			}
-			if hasEnabledAccountExcept(nextExclude) {
+			if ece.AccountID > 0 {
+				nextExclude := cloneIDSet(exclude)
+				nextExclude[ece.AccountID] = true
+				nextHard := cloneIDSet(hardExclude)
+				nextHard[ece.AccountID] = true
+				if hasEligibleAccountForModel(mc, nextExclude, nextHard) {
+					exclude[ece.AccountID] = true
+					hardExclude[ece.AccountID] = true
+					logf("[cookie] 账号 #%d 收到空内容帧（%v），排除本轮并切换其他账号重试", ece.AccountID, ece)
+					nonThrottleTries++
+					continue
+				}
 				exclude[ece.AccountID] = true
-				logf("[cookie] 账号 #%d 收到空内容帧（%v），排除本轮并切换其他账号重试", ece.AccountID, ece)
-				acctTries++
+				hardExclude[ece.AccountID] = true
+				if ok, serr := tryWavePoolBackoff(); serr != nil {
+					return res, serr
+				} else if ok {
+					continue
+				}
+			}
+		}
+		if retryOnAnotherAccount(res, err, mc, exclude) {
+			if errors.As(err, &mde) && mde.AccountID > 0 {
+				hardExclude[mde.AccountID] = true
+			}
+			if ok, serr := tryWavePoolBackoff(); serr != nil {
+				return res, serr
+			} else if ok {
+				continue
+			}
+			nonThrottleTries++
+			continue
+		}
+		if err != nil && res != nil && len(res.FailedAccountIDs) > 0 && res.Emitted == "" && res.EmittedReasoning == "" {
+			if ok, serr := tryWavePoolBackoff(); serr != nil {
+				return res, serr
+			} else if ok {
 				continue
 			}
 		}
-		if !retryOnAnotherAccount(res, err, mc, exclude) {
-			return res, err
-		}
-		acctTries++
+		return res, err
 	}
 	return res, err
 }
@@ -812,11 +1003,11 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 
 func streamGenerateOnceCtx(ctx context.Context, prompt, latest string, mc ModelConfig, pending []pendingUpload,
 	onDelta, onReasoning func(string), exclude map[int64]bool) (*StreamResult, error) {
-	return streamGenerateOnceWithRetryCtx(ctx, prompt, latest, mc, pending, onDelta, onReasoning, exclude, 0, 0)
+	return streamGenerateOnceWithRetryCtx(ctx, prompt, latest, mc, pending, onDelta, onReasoning, exclude, 0, nil)
 }
 
 func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, mc ModelConfig, pending []pendingUpload,
-	onDelta, onReasoning func(string), exclude map[int64]bool, retryAccountID int64, sameRetriesLeft int) (*StreamResult, error) {
+	onDelta, onReasoning func(string), exclude map[int64]bool, retryAccountID int64, sameAcctRetries map[int64]int) (*StreamResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -861,14 +1052,20 @@ func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, 
 	}
 
 	// 出错时也要把「用了哪个号 / 哪个出口」带回去，否则失败记录里全是空白。
+	// 选完号立刻记上 cookieID，避免 acquireSlot 失败时 AccountID=0 被外层误判为匿名降级。
 	// picked 是拿到 slot 之后才填的，闭包捕获它，后面每次 attrib 都带上当时的出口。
 	var picked Proxy
 	var cookieID int64
 	var cookieLabel string
+	var failedAccountIDs []int64
+	if acct != nil {
+		cookieID, cookieLabel = acct.ID, accountDisplayName(acct)
+	}
 	attrib := func(err error) (*StreamResult, error) {
 		return &StreamResult{
 			AccountID: cookieID, AccountLabel: cookieLabel,
-			ProxyID: picked.ID, ProxyName: picked.Name,
+			FailedAccountIDs: failedAccountIDs,
+			ProxyID:          picked.ID, ProxyName: picked.Name,
 		}, err
 	}
 
@@ -889,6 +1086,7 @@ func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, 
 				break
 			}
 			acct = next
+			cookieID, cookieLabel = acct.ID, accountDisplayName(acct)
 			p, slotOK, slotErr = acquireSlot(acct.ProxyID)
 		}
 		skip = busy
@@ -962,6 +1160,7 @@ func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, 
 		if xsrfErrBlamesCookie(err) {
 			markCookieByStatus(acct.ID, 401, err.Error())
 		}
+		failedAccountIDs = append(failedAccountIDs, acct.ID)
 		lastCookieErr = err
 		logf("[cookie] 账号 #%d 不可用，换下一个：%v", acct.ID, err)
 		if mc.PinAccountID > 0 {
@@ -986,7 +1185,7 @@ func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, 
 		if mc.PinAccountID > 0 {
 			return attrib(&pinnedAccountError{ID: mc.PinAccountID, Err: lastCookieErr})
 		}
-		if !rtCfg().FallbackAnon {
+		if !rtCfg().FallbackAnon || modelNeedsLogin(mc) {
 			// 默认报错而不是降级：cookie 失效后上游不会拒绝，只是把你当匿名用户，
 			// 纯文本请求照样 200 —— 于是 3.1 Pro 被静默降级成 3.5 Flash-Lite、
 			// 思考链消失，客户端完全看不出来。宁可明确失败也不给假的成功。
@@ -1135,9 +1334,12 @@ func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, 
 	rtracker := &deltaTracker{reasoning: true}
 	var fabGate *toolFenceGate
 	var fabTracker *deltaTracker
-	effectiveSameLeft := sameRetriesLeft
-	if effectiveSameLeft > 0 && cookieID > 0 && isAccountCoolingForModel(cookieID, mc) {
-		effectiveSameLeft = 0
+	effectiveSameLeft := 0
+	if sameAcctRetries != nil && mc.PinAccountID == 0 && cookieID > 0 &&
+		effectiveStrictModelMode(rtCfg()) != strictModeOff && !isAccountCoolingForModel(cookieID, mc) {
+		if left := maxSameAccountDowngradeRetries - sameAcctRetries[cookieID]; left > 0 {
+			effectiveSameLeft = left
+		}
 	}
 	strictCheck := strictLineCheckForRequest(mc, func() int64 { return cookieID }, false, exclude, effectiveSameLeft)
 	var lineCB func(string) error
@@ -1215,7 +1417,7 @@ func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, 
 			wcReq.Cookie = cookieStr
 			statusCode, raw, ttfb, setCookie, err = doWebChannelRequestCtx(ctx, wcReq, proxyURL, lineCB)
 		} else {
-			statusCode, raw, ttfb, setCookie, err = doGeminiRequestCtx(ctx, endpoint, body, geminiHeaders, proxyURL, lineCB)
+			statusCode, raw, ttfb, setCookie, err = doGeminiRequestFn(ctx, endpoint, body, geminiHeaders, proxyURL, lineCB)
 		}
 		if len(setCookie) > 0 && cookieID > 0 {
 			if merged := mergeSetCookie(cookieStr, setCookie); merged != cookieStr {
@@ -1348,17 +1550,23 @@ func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, 
 		// one extra video per attempt (burning daily quota). Once a conversation id
 		// exists, treat it as accepted and let fetchMediaArtifacts poll hNvQHb.
 		if !hasContentFrame(string(raw)) && !videoAccepted(mc.Tool, string(raw)) {
-			lastErr = &emptyContentFrameError{
+			ece := &emptyContentFrameError{
 				AccountID: cookieID,
 				RawLen:    len(raw),
 				Code:      extractBardErrorCode(string(raw)),
 			}
-			if pickedOK {
+			lastErr = ece
+			if pickedOK && ece.Code != "1095" {
 				// 记进代理健康度：1155 跟出口质量强相关（干净出口 60+ 次 0 发生，
 				// 脏出口一天约 9 次），连续踩中说明这个出口该歇了。
+				// 1095（BAS_THROTTLE_OVER_LIMIT）是账号级限流，不应误把健康代理熔断。
 				recordProxyResult(picked.ID, false, lastErr.Error())
 			}
 			if tracker.emitted != "" || rtracker.emitted != "" {
+				break
+			}
+			// 1095（BAS_THROTTLE_OVER_LIMIT）统一交由外层在释放出口 slot 后做分层退避或快速切号，绝不占着并发槽位原地硬撞。
+			if ece.Code == "1095" && mc.PinAccountID == 0 {
 				break
 			}
 			if attempt < attempts-1 {
@@ -1389,6 +1597,7 @@ func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, 
 			recordProxyResult(picked.ID, true, "")
 		}
 		markCookieByStatus(cookieID, 200, "")
+		noteAccountThrottleRecovered(cookieID)
 		result := &StreamResult{
 			Emitted:           tracker.emitted,
 			EmittedReasoning:  rtracker.emitted,
