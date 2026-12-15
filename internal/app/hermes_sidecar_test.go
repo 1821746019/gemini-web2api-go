@@ -99,7 +99,7 @@ func TestHermesInterruptedToolCallSidecarEmitsEarlyCloseAndConsumesOnce(t *testi
 	resetConversationTestState(t)
 	seedConversationTestLogin(t, "hermes-early-close")
 	rtMu.Lock()
-	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.BranchKeepTaskSession = true, false, true
+	rtVal.MultiTurn, rtVal.AnonFirst = true, false
 	rtMu.Unlock()
 
 	var sentPrompts []string
@@ -134,7 +134,7 @@ func TestHermesInterruptedToolCallSidecarEmitsEarlyCloseAndConsumesOnce(t *testi
 	})
 
 	tools := conversationTestTools()
-	mc := Models["gemini-4-neon"]
+	mc := Models["gemini-4-neon-task"]
 
 	// Turn 1: UserMsg1 -> Res1
 	h1 := []map[string]interface{}{{"role": "user", "content": "UserMsg1"}}
@@ -249,7 +249,7 @@ func TestOrphanedMultiTurnSidecarNeverHijacksMainSession(t *testing.T) {
 		resetConversationTestState(t)
 		seedConversationTestLogin(t, "orphan-sidecar")
 		rtMu.Lock()
-		rtVal.MultiTurn, rtVal.AnonFirst, rtVal.BranchKeepTaskSession = true, false, true
+		rtVal.MultiTurn, rtVal.AnonFirst = true, false
 		rtMu.Unlock()
 
 		var sentCIDs []string
@@ -274,7 +274,7 @@ func TestOrphanedMultiTurnSidecarNeverHijacksMainSession(t *testing.T) {
 		})
 
 		tools := conversationTestTools()
-		mc := Models["gemini-4-neon"]
+		mc := Models["gemini-4-neon-task"]
 		h1 := []map[string]interface{}{{"role": "user", "content": "UserMsg1"}}
 		if _, _, _, err := callGeminiConv(h1, mc, tools, "auto", nil, nil); err != nil {
 			t.Fatal(err)
@@ -345,7 +345,7 @@ func TestSidecarTimeoutNeverSupersedesLiveSidecarAndStaleRev2DoesNotBlock(t *tes
 		resetConversationTestState(t)
 		seedConversationTestLogin(t, "btw-no-supersede")
 		rtMu.Lock()
-		rtVal.MultiTurn, rtVal.AnonFirst, rtVal.BranchKeepTaskSession = true, false, true
+		rtVal.MultiTurn, rtVal.AnonFirst = true, false
 		rtMu.Unlock()
 		oldWait := sidecarFlightWaitTimeout
 		sidecarFlightWaitTimeout = 80 * time.Millisecond
@@ -382,7 +382,7 @@ func TestSidecarTimeoutNeverSupersedesLiveSidecarAndStaleRev2DoesNotBlock(t *tes
 		})
 
 		tools := conversationTestTools()
-		mc := Models["gemini-4-neon"]
+		mc := Models["gemini-4-neon-task"]
 		h1 := []map[string]interface{}{{"role": "user", "content": "U1"}}
 		if _, _, _, err := callGeminiConv(h1, mc, tools, "auto", nil, nil); err != nil {
 			t.Fatal(err)
@@ -435,7 +435,7 @@ func TestSidecarTimeoutNeverSupersedesLiveSidecarAndStaleRev2DoesNotBlock(t *tes
 		resetConversationTestState(t)
 		seedConversationTestLogin(t, "stale-rev2-t2")
 		rtMu.Lock()
-		rtVal.MultiTurn, rtVal.AnonFirst, rtVal.BranchKeepTaskSession = true, false, true
+		rtVal.MultiTurn, rtVal.AnonFirst = true, false
 		rtMu.Unlock()
 		oldWait := sidecarFlightWaitTimeout
 		sidecarFlightWaitTimeout = 400 * time.Millisecond
@@ -480,7 +480,7 @@ func TestSidecarTimeoutNeverSupersedesLiveSidecarAndStaleRev2DoesNotBlock(t *tes
 		})
 
 		tools := conversationTestTools()
-		mc := Models["gemini-4-neon"]
+		mc := Models["gemini-4-neon-task"]
 
 		// Turn 1 + rev1 (leaves K_rev1 pointing at base1)
 		h1 := []map[string]interface{}{{"role": "user", "content": "U1"}}
@@ -555,7 +555,7 @@ func TestSidecarDetachesOnClientCancelPreservingMainSessionCache(t *testing.T) {
 		resetConversationTestState(t)
 		seedConversationTestLogin(t, "detach-reuse")
 		rtMu.Lock()
-		rtVal.MultiTurn, rtVal.AnonFirst, rtVal.BranchKeepTaskSession = true, false, true
+		rtVal.MultiTurn, rtVal.AnonFirst = true, false
 		rtMu.Unlock()
 		oldWait := sidecarFlightWaitTimeout
 		sidecarFlightWaitTimeout = 2 * time.Second
@@ -614,7 +614,7 @@ func TestSidecarDetachesOnClientCancelPreservingMainSessionCache(t *testing.T) {
 		t.Cleanup(func() { runConversationTurn = oldRun })
 
 		tools := conversationTestTools()
-		mc := Models["gemini-4-neon"]
+		mc := Models["gemini-4-neon-task"]
 
 		h1 := []map[string]interface{}{{"role": "user", "content": "U1"}}
 		if _, _, _, err := callGeminiConv(h1, mc, tools, "auto", nil, nil); err != nil {
@@ -829,7 +829,7 @@ func TestSidecarDetachesOnClientCancelPreservingMainSessionCache(t *testing.T) {
 		}()
 
 		t0 := time.Now()
-		_, _, _, rel := convTakeForCallWithSidecar([]string{"base1", "base2", "user3"}, context.Background(), nil, nil)
+		_, _, _, rel := convTakeForCallWithSidecar([]string{"base1", "base2", "user3"}, ModelConfig{}, context.Background(), nil, nil)
 		rel()
 		if elapsed := time.Since(t0); elapsed >= 150*time.Millisecond {
 			t.Fatalf("superseded shallower flight hijacked deeper flight or stalled retry: waited %v", elapsed)

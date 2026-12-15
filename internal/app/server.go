@@ -61,13 +61,16 @@ func buildUsage(prompt, text string, responsesAPI bool) map[string]int {
 	return buildUsageWithReasoning(prompt, text, "", responsesAPI)
 }
 
-// buildUsageWithReasoning 在 usage 里单列思考链的 token 数。
+// buildUsageWithReasoning 在 usage 里单列思考链的 token 数（默认按 Chat 会话倍率估算）。
 //
 // 思考链**不计入** completion_tokens：它是模型自己的推理过程，客户端默认不展示，
 // 算进去等于让用户为看不见的输出买单（下游 newapi 是按 completion_tokens 计费的）。
-// 单列在 completion_tokens_details.reasoning_tokens 里，跟 OpenAI 的做法一致，
-// 想计费的人自己加。
+// 单列在 reasoning_tokens 里，想计费的人自己加。
 func buildUsageWithReasoning(prompt, text, reasoning string, responsesAPI bool) map[string]int {
+	return buildUsageWithReasoningForSession(prompt, text, reasoning, false, responsesAPI)
+}
+
+func buildUsageWithReasoningForSession(prompt, text, reasoning string, taskSession, responsesAPI bool) map[string]int {
 	// 媒体产物是 base64 data URL，上百万字符。不计进 output token：那是二进制内容，
 	// 按 token 计费等于让用户为看不见的字节买单，下游 newapi 按 output token 收钱。
 	in, out := countTokens(prompt), countTokens(stripDataURLs(text))
@@ -84,7 +87,7 @@ func buildUsageWithReasoning(prompt, text, reasoning string, responsesAPI bool) 
 		"total_tokens":      in + out,
 	}
 	if reasoning != "" {
-		u["reasoning_tokens"] = countTokens(reasoning)
+		u["reasoning_tokens"] = thoughtsTokenCount(reasoning, taskSession)
 	}
 	return u
 }
@@ -287,6 +290,7 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{"message": err.Error()}})
 		return
 	}
+	applyOpenAIThinkingOption(&modelCfg, req)
 
 	messagesRaw, _ := req["messages"].([]interface{})
 	var messages []map[string]interface{}
@@ -466,13 +470,14 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// usageOf 是 buildUsageWithReasoning 的便捷包装，res 可能为 nil。
+// usageOf 是 buildUsageWithReasoningForSession 的便捷包装，res 可能为 nil。
 func usageOf(prompt, text string, res *StreamResult) map[string]int {
-	r := ""
+	r, taskSession := "", false
 	if res != nil {
 		r = res.Reasoning
+		taskSession = res.TaskSession
 	}
-	return buildUsageWithReasoning(prompt, text, r, false)
+	return buildUsageWithReasoningForSession(prompt, text, r, taskSession, false)
 }
 
 // remainingText 返回最终文本里还没通过 onDelta 发出去的部分。

@@ -172,7 +172,7 @@ func conversationTestRawWithIDs(t *testing.T, text, cid, rid, rcid string) strin
 	return strings.NewReplacer("c_test", cid, "r_test", rid, "rc_test", rcid).Replace(raw)
 }
 
-func TestArchivedConversationRequiresTheOriginalEnabledAccountAndRoute(t *testing.T) {
+func TestArchivedConversationRequiresTheOriginalEnabledAccountAndRelaxesProxy(t *testing.T) {
 	resetConversationTestState(t)
 	id := addTestAccount(t, "branch-no-longer-usable")
 	req := &convState{cid: "c_source", rid: "r_first", turn: 1, isLogin: true, accountID: id, archived: true}
@@ -182,9 +182,7 @@ func TestArchivedConversationRequiresTheOriginalEnabledAccountAndRoute(t *testin
 		return nil, fmt.Errorf("must not make an upstream request: %s", r.URL.Path)
 	})
 	mc := Models["gemini-3.5-flash-lite"]
-	if _, err := streamGenerateConv("new question", mc, req, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "原出口") {
-		t.Errorf("a branch must not switch its original egress: %v", err)
-	}
+	// 停用账号必须直接拒绝，不发任何上游请求
 	if err := accountSetStatus(id, "disabled"); err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +191,7 @@ func TestArchivedConversationRequiresTheOriginalEnabledAccountAndRoute(t *testin
 		t.Errorf("a branch must not use a disabled account from a cached snapshot: %v", err)
 	}
 	if calls != 0 {
-		t.Fatalf("unusable anchor sent %d upstream requests", calls)
+		t.Fatalf("disabled account anchor sent %d upstream requests", calls)
 	}
 }
 
@@ -249,7 +247,7 @@ func TestBranchedModelsOmitSlot49(t *testing.T) {
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			})
 			rtMu.Lock()
-			rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts, rtVal.BranchKeepTaskSession = true, false, 1, false
+			rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts = true, false, 1
 			rtMu.Unlock()
 			msg := func(role, text string) map[string]any { return map[string]any{"role": role, "content": text} }
 			mc := Models[tc.model]
@@ -331,7 +329,7 @@ func TestSessionForkAndRewindInterleaving(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	})
 	rtMu.Lock()
-	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts, rtVal.BranchKeepTaskSession = true, false, 1, false
+	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts = true, false, 1
 	rtMu.Unlock()
 	msg := func(role, text string) map[string]any { return map[string]any{"role": role, "content": text} }
 	mc := Models["gemini-4-neon"]
@@ -480,7 +478,7 @@ func TestForkWithChangedSessionMetadataAndImagesReusesAndBranchesWithoutReplay(t
 		return &http.Response{StatusCode: 200, Header: hdr, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	})
 	rtMu.Lock()
-	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts, rtVal.BranchKeepTaskSession = true, false, 1, false
+	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts = true, false, 1
 	rtMu.Unlock()
 
 	sysPrompt := func(convID, workdir string) map[string]any {
@@ -608,11 +606,11 @@ func TestBranchKeepTaskSessionStartsFreshTaskSession(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	})
 	rtMu.Lock()
-	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts, rtVal.BranchKeepTaskSession = true, false, 1, true
+	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.RetryAttempts = true, false, 1
 	rtMu.Unlock()
 
 	msg := func(role, text string) map[string]any { return map[string]any{"role": role, "content": text} }
-	mc := Models["gemini-4-neon"]
+	mc := Models["gemini-4-neon-task"]
 	ask := func(hist ...map[string]any) {
 		t.Helper()
 		if _, _, _, err := callGeminiConv(hist, mc, nil, nil, nil, nil); err != nil {

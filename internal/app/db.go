@@ -122,7 +122,7 @@ CREATE INDEX IF NOT EXISTS idx_accounts_pick ON accounts(status, last_used_at);
 -- 不存明文 cookie，启动加载时按 account_id 从 accounts 表恢复最新 cookie。
 CREATE TABLE IF NOT EXISTS conversations (
     prefix_key   TEXT PRIMARY KEY,
-    cid          TEXT NOT NULL,
+    cid          VARCHAR(128) NOT NULL,
     rid          TEXT NOT NULL,
     rcid         TEXT NOT NULL DEFAULT '',
     tok26        TEXT NOT NULL DEFAULT '',
@@ -134,12 +134,16 @@ CREATE TABLE IF NOT EXISTS conversations (
     archived     INTEGER NOT NULL DEFAULT 0,
     branched     INTEGER NOT NULL DEFAULT 0,
     task_session   INTEGER NOT NULL DEFAULT 0,
+    model_hex      VARCHAR(64) NOT NULL DEFAULT '',
+    model_mode     INTEGER NOT NULL DEFAULT 0,
+    think_wire     INTEGER NOT NULL DEFAULT 0,
     session_meta   TEXT,
     bg_review_hash VARCHAR(128) NOT NULL DEFAULT '',
     sidecar_close  VARCHAR(64) NOT NULL DEFAULT '',
     updated_at     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(updated_at);
+CREATE INDEX IF NOT EXISTS idx_conversations_cid ON conversations(cid);
 `
 
 func getDB() *dbx {
@@ -199,6 +203,15 @@ func getDB() *dbx {
 		_, _ = conn.Exec(`ALTER TABLE accounts ADD COLUMN authuser INTEGER NOT NULL DEFAULT 0`)
 		_, _ = conn.Exec(`ALTER TABLE conversations ADD COLUMN bg_review_hash VARCHAR(128) NOT NULL DEFAULT ''`)
 		_, _ = conn.Exec(`ALTER TABLE conversations ADD COLUMN sidecar_close VARCHAR(64) NOT NULL DEFAULT ''`)
+		_, _ = conn.Exec(`ALTER TABLE conversations ADD COLUMN model_hex VARCHAR(64) NOT NULL DEFAULT ''`)
+		_, _ = conn.Exec(`ALTER TABLE conversations ADD COLUMN model_mode INTEGER NOT NULL DEFAULT 0`)
+		_, _ = conn.Exec(`ALTER TABLE conversations ADD COLUMN think_wire INTEGER NOT NULL DEFAULT 0`)
+		if curDialect == dialectMySQL {
+			_, _ = conn.Exec(`ALTER TABLE conversations MODIFY COLUMN cid VARCHAR(128) NOT NULL`)
+			_, _ = conn.Exec(`CREATE INDEX idx_conversations_cid ON conversations(cid)`)
+		} else {
+			_, _ = conn.Exec(`CREATE INDEX IF NOT EXISTS idx_conversations_cid ON conversations(cid)`)
+		}
 		db = conn
 		dbw = &dbx{conn}
 		logf("[db] opened dialect=%d driver=%s", curDialect, driver)

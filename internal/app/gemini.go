@@ -64,14 +64,100 @@ const innerSlots = 99
 // 字符（对齐登录态抓包参数复测 3 组，8 次全灭）。所以带这个的模型跟 3.1 Pro 一样，
 // 没 cookie 时不暴露。
 const (
-	thinkingNormal   = 1
-	thinkingExtended = 2
-	// thinkingMedium 是 4 Argon 网页 UI「中等」思考档的线值（低=1 / 高=2 / 中=4）。
-	// 判据：2026-10-19 的 processSession 抓包里选中档时 think 槽（新协议字段 #81 =
-	// 老 inner[80]）发的就是 4；与 #37 自述一致。中档的思考在服务端内部完成、响应
-	// 不吐思考链，所以不映射 reasoning_content。
+	thinkingNormal   = 1 // Low / Off（无思考或最低档）
+	thinkingExtended = 2 // High（深度思考）
+	// thinkingMedium 是网页端 Chat Session「中等」思考档线值（1=Low/Off，4=Medium，2=High）。
+	// 2026-12-14 /u/5 Pro 实测：4 Neon think=4 回报 "4 Neon Medium" 且产出思考链，
+	// 4 Hydrogen think=4 回报 "4 Hydrogen Medium"。
 	thinkingMedium = 4
 )
+
+// supportsThinkingTiers 判断模型是否支持通过协议参数调节思考档位。
+// 媒体工具、Flash-Lite 以及显式 Task Session 模型（FEATURE_MODE_REMY / inner[49]=40，服务端固定内置轻量思考，
+// 2026-12-15 /u/5 实测 think=1/4/2 均忽略档位且统一产出思考摘要）不支持协议调档。
+func supportsThinkingTiers(mc ModelConfig) bool {
+	return mc.Tool == 0 && !mc.TaskSession && mc.HexID != hexFlashLite
+}
+
+// setThinkingWire 统一设置思考档位线值；无登录 cookie 时自动回落为普通档避免破坏匿名部署。
+func setThinkingWire(mc *ModelConfig, wire int) {
+	if mc == nil || !supportsThinkingTiers(*mc) {
+		return
+	}
+	if wire != thinkingNormal && !hasCookie() {
+		wire = thinkingNormal
+	}
+	mc.ThinkWire = wire
+	mc.Thinking = wire == thinkingExtended
+	mc.DefaultThinking = false
+}
+
+// applyDefaultThinkingTier 在请求未显式指定思考参数时，将支持思考档位的登录模型默认设为 Medium(4)。
+// 开启 anon_first 时，对本身无需登录的模型（如 gemini-3.6-flash）不强行加默认思考档，避免破坏匿名优先。
+func applyDefaultThinkingTier(mc *ModelConfig) {
+	if mc == nil || !supportsThinkingTiers(*mc) {
+		return
+	}
+	if mc.ThinkWire > 0 || mc.Thinking {
+		return
+	}
+	if !hasCookie() {
+		return
+	}
+	if rtCfg().AnonFirst && !modelBaseNeedsLogin(*mc) {
+		return
+	}
+	setThinkingWire(mc, thinkingMedium)
+	mc.DefaultThinking = true
+}
+
+// parseThinkingEffortLevel 解析各协议的思考档位名称到 Gemini 网页端线值（1=Off/Low, 4=Medium, 2=High）。
+func parseThinkingEffortLevel(raw string) (int, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "none", "off", "disabled", "disable", "minimal", "low":
+		return thinkingNormal, true
+	case "medium", "med":
+		return thinkingMedium, true
+	case "high", "xhigh", "max":
+		return thinkingExtended, true
+	default:
+		return 0, false
+	}
+}
+
+// thinkingWireFromBudget 将 Anthropic budget_tokens / Gemini thinkingBudget 映射到 1 / 4 / 2。
+// Gemini 官方约定 budget == 0 关闭思考，budget == -1 为动态思考（映射为 Medium）。
+func thinkingWireFromBudget(budget int) int {
+	switch {
+	case budget == 0:
+		return thinkingNormal
+	case budget < 0 || budget <= 8192:
+		return thinkingMedium
+	default:
+		return thinkingExtended
+	}
+}
+
+// applyOpenAIThinkingOption 解析 OpenAI /v1/chat/completions 的 reasoning_effort（及 reasoning.effort），
+// 未提供时默认采用 Medium 思考档位。
+func applyOpenAIThinkingOption(mc *ModelConfig, req map[string]interface{}) {
+	if mc == nil || !supportsThinkingTiers(*mc) {
+		return
+	}
+	effort := getStr(req, "reasoning_effort")
+	if effort == "" {
+		if rObj, ok := req["reasoning"].(map[string]interface{}); ok {
+			effort = getStr(rObj, "effort")
+		}
+	}
+	if effort != "" {
+		if wire, ok := parseThinkingEffortLevel(effort); ok {
+			setThinkingWire(mc, wire)
+			return
+		}
+	}
+	applyDefaultThinkingTier(mc)
+}
 
 // ModelConfig holds the server-side model id plus the legacy MODE_CATEGORY value.
 type ModelConfig struct {
@@ -87,11 +173,18 @@ type ModelConfig struct {
 	// ThinkWire >0 时直接作为思考档线值（header 下标15 / inner[80]），覆盖 Thinking
 	// 推出的 1/2。用于 4 Argon「中等」档（=thinkingMedium=4）。两者都不设 = 普通(1)。
 	ThinkWire int
+	// DefaultThinking 表示当前 ThinkWire 是由 applyDefaultThinkingTier 自动补上的默认值
+	// （客户端未显式请求思考档位）。fallback_anon 生效且模型本身不强制登录时可退回普通匿名档。
+	DefaultThinking bool
 	// Tool 非 0 时填 inner[49]，让服务端换后端模型生成媒体产物（14=生图 Nano Banana
 	// / 21=音乐 Lyria）。产物不在 StreamGenerate 响应里，要再走 hNvQHb 拿下载链、
 	// 用下载 host 认的 cookie 子集下回原始字节，见 media.go。跟登录态绑定：匿名请求
 	// 这个会被静默降级成一句「Are you signed in?」文本。
 	Tool int
+	// TaskSession 为真时走网页端 Task Session（FEATURE_MODE_REMY，inner[49]=40；mode=8 同时补齐 mode 8 槽位）。
+	// 2026-12-15 /u/5 实测：额度消耗显著低于 Chat Session（同题 1-3 vs 10+ credits）、防挂起、
+	// 服务端自带固定轻量思考（忽略 think=1/4/2 调档），但 KDNZr 分支会失忆，因此分支/rewind 时新建会话重发历史。
+	TaskSession bool
 	// Upstream 是真用上这个模型时服务端自报的显示名（不含思考档后缀："3.1 Pro High"
 	// 记 "3.1 Pro"）。strict_model 拿它判静默降级，空 = 不判（媒体工具回报的是
 	// "Nano Banana 2" 这类后端名）。只能用显示名：跟它并排的 hex 现在不管实际用了
@@ -170,30 +263,15 @@ var Models = map[string]ModelConfig{
 	// 代号 Carbon4p0）。Argon 这个名字留着兼容老配置，gemini-4-carbon 是同一条路由的新名字。
 	"gemini-4-argon":  {HexID: hexArgon4, Mode: 8, Upstream: "4 Argon", UpstreamAliases: []string{"4 Carbon"}, Desc: "alias of gemini-4-carbon (upstream renamed 4 Argon to 4 Carbon); needs a signed-in PAID/Ultra Google account"},
 	"gemini-4-carbon": {HexID: hexArgon4, Mode: 8, Upstream: "4 Carbon", UpstreamAliases: []string{"4 Argon"}, Desc: "4 Carbon (most complex work); needs a signed-in PAID/Ultra Google account (free accounts get switched to 4 Hydrogen)"},
-	// 4 Neon（#84）：Mode=3 选中它，付费号专属。
-	"gemini-4-neon": {HexID: hexNeon4, Mode: 3, Upstream: "4 Neon", UpstreamAliases: []string{"3.1 Pro"}, Desc: "4 Neon (deeper analysis); needs a signed-in PAID/Ultra Google account"},
+	// 4 Neon（#84）：Mode=3 选中它，付费号专属。思考档位通过协议参数（reasoning_effort / thinking / thinkingConfig）调节，默认 Medium。
+	"gemini-4-neon": {HexID: hexNeon4, Mode: 3, Upstream: "4 Neon", UpstreamAliases: []string{"3.1 Pro"}, Desc: "4 Neon (deeper analysis); supports thinking tiers via protocol params (default medium); needs a signed-in PAID/Ultra Google account"},
 
-	// 扩展思考版。inner[80]=2 跟模型 hex 正交，都能开；但只在登录态生效，
-	// 所以跟 3.1 Pro 一样在没 cookie 时不暴露。
-	"gemini-3.6-flash-thinking":      {HexID: hexFlash36, Mode: 1, Thinking: true, Upstream: "3.6 Flash", UpstreamAliases: []string{"4 Hydrogen"}, Desc: "3.6 Flash with extended thinking; needs a signed-in cookie"},
-	"gemini-3.5-flash-lite-thinking": {HexID: hexFlashLite, Mode: 6, Thinking: true, Upstream: "3.5 Flash-Lite", Desc: "3.5 Flash-Lite with extended thinking; needs a signed-in cookie"},
-	"gemini-3.1-pro-thinking":        {HexID: hexPro31, Mode: 3, Thinking: true, Upstream: "3.1 Pro", UpstreamAliases: []string{"4 Neon"}, Desc: "alias of gemini-4-neon-thinking; needs a signed-in PAID/Ultra account"},
-	"gemini-3.8-flash-thinking":      {HexID: hexFlash38, Mode: 1, Thinking: true, Upstream: "3.8 Flash", UpstreamAliases: []string{"4 Hydrogen"}, Desc: "Legacy Flash route with extended thinking, now 4 Hydrogen; needs a signed-in Google account"},
-	"gemini-3.7-flash-thinking":      {HexID: hexFlash38, Mode: 1, Thinking: true, Upstream: "3.8 Flash", UpstreamAliases: []string{"4 Hydrogen"}, Desc: "alias of gemini-3.8-flash-thinking"},
-	// 同一路由的扩展思考（think=2），不是其他账号清单里独立的 Mode=5 Thinking 模型。
-	// 实测 Ultra 号回报 "4 Hydrogen High"；免费号回报普通 "4 Hydrogen"（没有 High 档）。
-	"gemini-4-hydrogen-thinking": {HexID: hexHydrogen4, Mode: 1, Thinking: true, Upstream: "4 Hydrogen", Desc: "4 Hydrogen with extended thinking (High tier on paid accounts; free accounts get the normal tier); needs a signed-in cookie"},
-	// 4 Neon + 扩展思考：实测回报 "4 Neon High"，思考链走 [4][0][37][0][0]。
-	"gemini-4-neon-thinking": {HexID: hexNeon4, Mode: 3, Thinking: true, Upstream: "4 Neon", UpstreamAliases: []string{"3.1 Pro"}, Desc: "4 Neon with extended thinking; currently answers at the normal tier (the request slot that stops Neon from hanging disables High); needs a signed-in PAID/Ultra account"},
-	// 4 Argon + 扩展思考：Mode=8（选 Argon）+ inner[80]=2（上游现在把这档叫 "High"）。
-	// 实测回报 "4 Argon High" 且带思考链（硬题 985 字符，走既有 [4][0][37][0][0] 路径，
-	// 无需改抽取代码）→ 映射成 reasoning_content。付费/Ultra 专属。
-	// 2026-11-16 起 mode 8 要带 inner[49]=40 才不挂，而它会关掉思考档：现在回报普通 "4 Carbon"
-	// （见 streamGenerateOnce 里 mode 8 那段）。名字留着，等找到兼得的办法。
-	"gemini-4-argon-thinking": {HexID: hexArgon4, Mode: 8, Thinking: true, Upstream: "4 Argon", UpstreamAliases: []string{"4 Carbon"}, Desc: "4 Carbon/Argon with extended thinking; currently answers at the normal tier (the request slot that stops mode 8 from hanging disables High); needs a signed-in PAID/Ultra account"},
-	// 中档：think 线值 4（高档是 2）。中档思考在服务端内部完成、不吐思考链，所以不设
-	// Thinking（不期望 reasoning_content），登录门控靠 hexArgon4 + thinkWire。
-	"gemini-4-argon-thinking-medium": {HexID: hexArgon4, Mode: 8, ThinkWire: thinkingMedium, Upstream: "4 Argon", UpstreamAliases: []string{"4 Carbon"}, Desc: "4 Argon at the Medium thinking tier (thinks server-side, no reasoning_content); needs a signed-in PAID/Ultra account"},
+	// 显式 Task Session 变体（FEATURE_MODE_REMY, inner[49]=40）：
+	// 额度消耗比 Chat Session 低数倍、防挂起、服务端自带固定轻量思考（忽略协议调档参数）；
+	// 多轮原地续接完全可用，分支或 rewind 时自动新建 Task Session 避免 KDNZr 失忆。
+	"gemini-4-neon-task":     {HexID: hexNeon4, Mode: 3, TaskSession: true, Upstream: "4 Neon", UpstreamAliases: []string{"3.1 Pro"}, Desc: "4 Neon (Task Session): low quota cost, anti-hang, fixed built-in thinking (ignores thinking-tier params), rebuilds fresh session on rewind/branch; needs a signed-in PAID/Ultra Google account"},
+	"gemini-4-hydrogen-task": {HexID: hexHydrogen4, Mode: 1, TaskSession: true, Upstream: "4 Hydrogen", Desc: "4 Hydrogen (Task Session): low quota cost, anti-hang, fixed built-in thinking (ignores thinking-tier params), rebuilds fresh session on rewind/branch; needs a signed-in Google account"},
+	"gemini-4-carbon-task":   {HexID: hexArgon4, Mode: 8, TaskSession: true, Upstream: "4 Carbon", UpstreamAliases: []string{"4 Argon"}, Desc: "4 Carbon (Task Session): low quota cost, anti-hang, fixed built-in thinking (ignores thinking-tier params), rebuilds fresh session on rewind/branch; needs a signed-in PAID/Ultra Google account"},
 
 	// 媒体生成。inner[49] 一填，服务端换后端模型出图/出乐；产物走 hNvQHb + 下载 host
 	// 取回，以 base64 data URL 塞进 content 返回。都要登录态，没 cookie 时不暴露。
@@ -213,6 +291,11 @@ func hasCookie() bool {
 	return enabled > 0
 }
 
+// modelBaseNeedsLogin 判断模型本身（不含思考档位）是否必须登录态。
+func modelBaseNeedsLogin(mc ModelConfig) bool {
+	return mc.HexID == hexPro31 || mc.HexID == hexFlash38 || mc.HexID == hexArgon4 || mc.HexID == hexNeon4 || mc.Tool > 0 || mc.TaskSession
+}
+
 // modelNeedsLogin 判断一个模型是否必须登录态才真正生效。匿名请求这批会被服务端
 // 静默换成别的模型、思考链消失、媒体工具变成一句 "Are you signed in?" 文本。是
 // 「没 cookie 时排除哪些模型」和「#20 匿名优先要不要占一个 cookie 账号」共用的单一判据。
@@ -220,7 +303,13 @@ func hasCookie() bool {
 // 按 HexID + Thinking + Tool 判：Hydrogen 和付费档的 hex（Pro/Neon/Carbon）一律要登录，
 // 其余登录模型都被 Thinking 或 Tool 覆盖。
 func modelNeedsLogin(mc ModelConfig) bool {
-	return mc.HexID == hexPro31 || mc.HexID == hexFlash38 || mc.HexID == hexArgon4 || mc.HexID == hexNeon4 || mc.Thinking || mc.ThinkWire > 0 || mc.Tool > 0
+	return modelBaseNeedsLogin(mc) || mc.thinkWire() != thinkingNormal
+}
+
+// modelCanFallbackAnon 判断在 cookie 不可用且开启 fallback_anon 时能否退回匿名：
+// 模型本身无需登录，且未显式要求非普通思考档（自动补的默认 Medium 允许退回匿名普通档）。
+func modelCanFallbackAnon(mc ModelConfig) bool {
+	return !modelBaseNeedsLogin(mc) && (mc.thinkWire() == thinkingNormal || mc.DefaultThinking)
 }
 
 // anonFirstEligible 判断「匿名优先」开关下这次请求能不能走匿名（不占 cookie 账号）：
@@ -249,28 +338,18 @@ func applyMode8Slots(inner []interface{}) {
 	inner[98] = 1
 }
 
-// applyNoHangSlots 给付费号容易挂起的 mode 补槽。signedIn 为真表示这次带登录 cookie，
-// paid 为真表示查到这个号是付费档（jSf9Qc 档位 > 1，见 tier.go），tw 是思考档（header 下标 15）。
-func applyNoHangSlots(inner []interface{}, mode int, signedIn, paid bool, tw int) {
-	if mode == 8 {
+// applyTaskSessionSlots 仅为显式 Task Session 模型（mc.TaskSession==true，即 -task 变体）补齐
+// FEATURE_MODE_REMY（inner[49]=40）及 mode 8 槽位。匿名不补（匿名带 49=40 会 0.2 秒回空响应）。
+// 普通非媒体文本模型一律走纯 Chat Session（inner[49]=nil），保留完整思考档位和无失忆 KDNZr 分支。
+func applyTaskSessionSlots(inner []interface{}, mc ModelConfig, signedIn bool) {
+	if !mc.TaskSession || mc.Tool > 0 || !signedIn {
+		return
+	}
+	if mc.Mode == 8 {
 		applyMode8Slots(inner)
+		return
 	}
-	// 付费号的 mode 1（4 Hydrogen）/ mode 6（付费号上是 Auto，实测也回报 4 Hydrogen）不带
-	// botguard 时会时不时挂起（#118）。2026-12-02 Ultra 号新旧两版同窗交替各 5 次：不带 49
-	// Hydrogen 一次拖到 48 秒、mode 6 一次 60 秒超时另两次 37 / 48 秒；带 40 全部 5-9 秒。
-	// 看图请求不带 49 这轮 5/5 正常，但它走的也是 mode 1，一并补上。
-	// 思考档不补：不带 49 的 Hydrogen High 这轮 5/5、11-30 3/3 都没挂，带了反而回报普通档。
-	// 免费号不补：免费号不带 49 正常，补了只会让临时对话失效。档位查不到按免费号处理。
-	if signedIn && paid && (mode == 1 || mode == 6) && tw == thinkingNormal {
-		inner[49] = 40
-	}
-	// 4 Neon（mode 3）同理：付费号上不带 botguard（inner[3]/[4]）就挂，inner[49]=40 绕得过去。
-	// 2026-11-30 Ultra 号同一程序交替：不带 49 普通 0/5、-thinking 0/3 全挂到超时；带 40 普通
-	// 5/5、-thinking 3/3，但 -thinking 只回报普通 "4 Neon"（High 没了）。Neon 只有付费号能用，
-	// 所以不用查档位。只在登录态发：匿名带 49=40 会 0.2 秒回空响应。
-	if mode == 3 && signedIn {
-		inner[49] = 40
-	}
+	inner[49] = 40
 }
 
 // temporaryChatEligible 判断这次请求该不该走网页端原生「临时对话」（inner[45]=1，#34）。
@@ -371,6 +450,30 @@ type StreamResult struct {
 	MediaErr error
 	// FabricatedTurnCut 表示上游在输出合法 tool_call 后开始伪造后续轮次，已提前掐断上游流。
 	FabricatedTurnCut bool
+	// TaskSession 表示本次请求实际命中了 Task Session（inner[49]=40），供三协议按会话形态自动选择思考 Token 放大倍率。
+	TaskSession bool
+}
+
+// thoughtsTokenMultiplier 按本次会话实际形态返回思考摘要 Token 放大倍率：
+// Chat Session 思考摘要较完整（默认 3x），Task Session 思考摘要极度压缩（默认 10x）。
+func thoughtsTokenMultiplier(taskSession bool) int {
+	c := rtCfg()
+	mult := c.ThoughtsTokenMultiplier
+	if taskSession {
+		mult = c.TaskThoughtsTokenMultiplier
+	}
+	if mult < 1 {
+		return 1
+	}
+	return mult
+}
+
+// thoughtsTokenCount 按当前会话形态估算思考链真实 Token 占用，供 OpenAI / Anthropic / Gemini 三协议共用。
+func thoughtsTokenCount(reasoning string, taskSession bool) int {
+	if reasoning == "" {
+		return 0
+	}
+	return countTokens(reasoning) * thoughtsTokenMultiplier(taskSession)
 }
 
 // RateLimitError 表示所有 IP slot 都达到了限流上限。
@@ -863,7 +966,7 @@ func streamGenerateWithFilesCtx(ctx context.Context, prompt, latest string, mc M
 			}
 			return res, err
 		}
-		if usedLoginAccount && next != nil && next.AccountID == 0 && (!rtCfg().FallbackAnon || modelNeedsLogin(mc)) {
+		if usedLoginAccount && next != nil && next.AccountID == 0 && (!rtCfg().FallbackAnon || !modelCanFallbackAnon(mc)) {
 			return res, err
 		}
 		res, err = next, nextErr
@@ -1185,7 +1288,7 @@ func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, 
 		if mc.PinAccountID > 0 {
 			return attrib(&pinnedAccountError{ID: mc.PinAccountID, Err: lastCookieErr})
 		}
-		if !rtCfg().FallbackAnon || modelNeedsLogin(mc) {
+		if !rtCfg().FallbackAnon || !modelCanFallbackAnon(mc) {
 			// 默认报错而不是降级：cookie 失效后上游不会拒绝，只是把你当匿名用户，
 			// 纯文本请求照样 200 —— 于是 3.1 Pro 被静默降级成 3.5 Flash-Lite、
 			// 思考链消失，客户端完全看不出来。宁可明确失败也不给假的成功。
@@ -1195,6 +1298,11 @@ func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, 
 		}
 		logf("[cookie] 试过的 %d 个账号都不可用，本次降级匿名（能力会退化到匿名档）", len(tried))
 		cookieID, cookieLabel = 0, ""
+	}
+	if cookieStr == "" && mc.DefaultThinking {
+		mc.ThinkWire = thinkingNormal
+		mc.Thinking = false
+		mc.DefaultThinking = false
 	}
 
 	// endpoint 要等号和出口都定下来才能拼：
@@ -1274,15 +1382,15 @@ func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, 
 	if tw != thinkingNormal {
 		inner[96] = 1
 	}
-	applyNoHangSlots(inner, mc.Mode, cookieStr != "",
-		cookieStr != "" && paidAccount(cookieStr, sapisid, xsrfToken, proxyURL, authUser), tw)
+	applyTaskSessionSlots(inner, mc, cookieStr != "")
 	// 媒体工具开关。填了服务端就换后端模型出图/出乐（响应里带产物引用，字节要另取）。
 	if mc.Tool > 0 {
 		inner[49] = mc.Tool
 	}
 	// 带 49=40 时 inner[45] 临时对话不生效（2026-11-30 Ultra 号：49=40 成功 16 次，会话列表多出 16 条；
 	// 不带 49 的成功请求一条没留），自动删会话不能再以「临时对话开着」为由跳过。
-	tempChatHolds := tempChat && inner[49] != 40
+	isTaskSession := inner[49] == 40
+	tempChatHolds := tempChat && !isTaskSession
 	// 视频还要在 inner[55] 指定画幅比例：[[16]]=16:9，[[17]]=9:16（抓包）。
 	if mc.Tool == toolVideo {
 		aspect := 16
@@ -1611,6 +1719,7 @@ func streamGenerateOnceWithRetryCtx(ctx context.Context, prompt, latest string, 
 			TTFBMs:            ttfb,
 			TotalMs:           time.Since(t0).Milliseconds(),
 			FabricatedTurnCut: fabricatedCut,
+			TaskSession:       isTaskSession,
 		}
 		// 媒体模型：生成的产物字节不在这条响应里，要用同一套 cookie / 出口再走一遍
 		// hNvQHb + 下载 host 取回。取不到就记 MediaErr，让上层报错而不是返回半成品。

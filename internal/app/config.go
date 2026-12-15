@@ -46,10 +46,7 @@ type Config struct {
 	MaxPromptBytes int `json:"max_prompt_bytes"`
 	// 是否走 Gemini 原生 conversation_id 服务端多轮。默认 true，见 conversation.go。
 	MultiTurn bool `json:"multi_turn"`
-	// Task Session（inner[49]=40）分支或 rewind 时是否新建高速 Task Session 重发上下文，
-	// 避免走网页 KDNZr 分支后永久降级为慢速 Chat Session。默认 true（选项 B）。
-	BranchKeepTaskSession bool `json:"branch_keep_task_session"`
-	// 多轮会话缓存保留及自动删除间隔（分钟，按最后活跃时间滑动计算）。默认 720（12 小时）。
+	// 多轮会话缓存保留及自动删除间隔（分钟，按会话 cid 最后活跃时间滑动计算）。默认 43200（30 天）。
 	ConvTTLMin int `json:"conv_ttl_min"`
 	// 出完结果是否自动删掉 gemini.google.com 上留下的这条会话（#19，rpc GzXR5e）。
 	// 只登录态生效（删除要 XSRF）；异步 best-effort，删失败只记日志不影响响应。默认 true。
@@ -90,8 +87,10 @@ type Config struct {
 	StreamIdleTimeoutSec int `json:"stream_idle_timeout_sec"`
 	// Cookie 后台保活间隔（分钟），0 = 关闭后台自动保活。默认 20。
 	RotateIntervalMin int `json:"rotate_interval_min"`
-	// Gemini 原生接口 usageMetadata 里思考摘要的 Token 放大倍率（网页端仅吐精简摘要）。默认 10。
+	// Chat Session 思考摘要的 Token 放大倍率（三协议统一生效，Chat 摘要较完整）。默认 3。
 	ThoughtsTokenMultiplier int `json:"thoughts_token_multiplier"`
+	// Task Session（inner[49]=40）思考摘要的 Token 放大倍率（Task 摘要极度精简）。默认 10。
+	TaskThoughtsTokenMultiplier int `json:"task_thoughts_token_multiplier"`
 }
 
 var (
@@ -132,8 +131,7 @@ func defaultConfig() Config {
 		// 135,990 字节各 1/3，141,920 字节各 1/3。取 128000 留一点余量。
 		MaxPromptBytes:         128000,
 		MultiTurn:              true,
-		BranchKeepTaskSession:  true,
-		ConvTTLMin:             720,
+		ConvTTLMin:             43200,
 		AutoDeleteConversation: true,
 		AnonFirst:              false,
 		TemporaryChat:          false,
@@ -144,8 +142,9 @@ func defaultConfig() Config {
 		StrictModelMode:         "",
 		StrictModelMinQuotaPct:  10,
 		StrictModelCooldownMin:  300,
-		RotateIntervalMin:       20,
-		ThoughtsTokenMultiplier: 10,
+		RotateIntervalMin:           20,
+		ThoughtsTokenMultiplier:     3,
+		TaskThoughtsTokenMultiplier: 10,
 	}
 }
 

@@ -54,10 +54,7 @@ type RuntimeConfig struct {
 	// 命中就只发最新一句、历史留服务端，绕开单请求字节墙。匿名/登录都行，见 conversation.go。
 	// 默认 true。实测多轮不放大上下文窗口，只让长对话不撞单请求墙。
 	MultiTurn bool `json:"multi_turn"`
-	// BranchKeepTaskSession 控制 Task Session（inner[49]=40，如 4 Neon / 付费 4 Hydrogen）
-	// 在分支或 rewind 时的策略：true（默认）= 新建高速 Task Session 重发历史；false = 走网页 KDNZr 分支（降速为 Chat Session）。
-	BranchKeepTaskSession bool `json:"branch_keep_task_session"`
-	// 多轮会话缓存保留及自动删除间隔（分钟，按最后活跃时间滑动计算）。默认 720（12 小时，对齐 Gemini 4 隐式缓存 SSD 持久层）。
+	// 多轮会话缓存保留及自动删除间隔（分钟，按会话 cid 最后活跃时间滑动计算）。默认 43200（30 天）。
 	ConvTTLMin int `json:"conv_ttl_min"`
 	// 出完结果（或多轮会话过期/淘汰后）自动删掉 gemini.google.com 上的会话（#19）。只登录态生效。默认 true。
 	AutoDeleteConversation bool `json:"auto_delete_conversation"`
@@ -98,8 +95,10 @@ type RuntimeConfig struct {
 	StreamIdleTimeoutSec int `json:"stream_idle_timeout_sec"`
 	// Cookie 后台保活间隔（分钟），0 = 关闭后台自动保活。默认 20。
 	RotateIntervalMin int `json:"rotate_interval_min"`
-	// Gemini 原生接口 usageMetadata 里思考摘要的 Token 放大倍率（网页端仅吐精简摘要）。默认 10。
+	// Chat Session 思考摘要的 Token 放大倍率（三协议统一生效）。默认 3。
 	ThoughtsTokenMultiplier int `json:"thoughts_token_multiplier"`
+	// Task Session（inner[49]=40）思考摘要的 Token 放大倍率（三协议统一生效）。默认 10。
+	TaskThoughtsTokenMultiplier int `json:"task_thoughts_token_multiplier"`
 }
 
 const runtimeConfigKey = "runtime_config"
@@ -132,10 +131,9 @@ func initRuntimeConfig() {
 		StrictProxyBinding: cfg.StrictProxyBinding,
 		FallbackAnon:       cfg.FallbackAnon,
 		GeminiBLAuto:       cfg.GeminiBLAuto,
-		MaxPromptBytes:        cfg.MaxPromptBytes,
-		MultiTurn:             cfg.MultiTurn,
-		BranchKeepTaskSession: cfg.BranchKeepTaskSession,
-		ConvTTLMin:            cfg.ConvTTLMin,
+		MaxPromptBytes: cfg.MaxPromptBytes,
+		MultiTurn:      cfg.MultiTurn,
+		ConvTTLMin:     cfg.ConvTTLMin,
 
 		AutoDeleteConversation: cfg.AutoDeleteConversation,
 		AnonFirst:              cfg.AnonFirst,
@@ -149,8 +147,9 @@ func initRuntimeConfig() {
 		StrictModelCooldownMin: cfg.StrictModelCooldownMin,
 		StreamKeepaliveSec:      cfg.StreamKeepaliveSec,
 		StreamIdleTimeoutSec:    cfg.StreamIdleTimeoutSec,
-		RotateIntervalMin:       cfg.RotateIntervalMin,
-		ThoughtsTokenMultiplier: cfg.ThoughtsTokenMultiplier,
+		RotateIntervalMin:           cfg.RotateIntervalMin,
+		ThoughtsTokenMultiplier:     cfg.ThoughtsTokenMultiplier,
+		TaskThoughtsTokenMultiplier: cfg.TaskThoughtsTokenMultiplier,
 	}
 	replaceRetiredDefault(&base)
 	if raw := kvGet(runtimeConfigKey); raw != "" {
@@ -185,8 +184,9 @@ func rtCfg() RuntimeConfig {
 // 直接写 stderr 不走 logf：logf 只在 log_requests 开着时打，而这里跑在运行时配置
 // 装好之前，rtCfg() 还是零值，logf 一定不打。
 func replaceRetiredDefault(c *RuntimeConfig) {
-	if m, ok := Models[c.DefaultModel]; ok && m.Retired != "" {
-		fmt.Fprintf(os.Stderr, "[config] 默认模型 %s 已下线，改用 %s\n", c.DefaultModel, fallbackDefaultModel)
+	m, ok := Models[c.DefaultModel]
+	if !ok || m.Retired != "" {
+		fmt.Fprintf(os.Stderr, "[config] 默认模型 %s 已下线或已移除，改用 %s\n", c.DefaultModel, fallbackDefaultModel)
 		c.DefaultModel = fallbackDefaultModel
 	}
 }
@@ -218,7 +218,8 @@ func validateRuntimeConfig(c RuntimeConfig) error {
 		{"stream_idle_timeout_sec", c.StreamIdleTimeoutSec, 0, 600},
 		{"rotate_interval_min", c.RotateIntervalMin, 0, 1440},
 		{"thoughts_token_multiplier", c.ThoughtsTokenMultiplier, 1, 100},
-		{"conv_ttl_min", c.ConvTTLMin, 5, 10080},
+		{"task_thoughts_token_multiplier", c.TaskThoughtsTokenMultiplier, 1, 100},
+		{"conv_ttl_min", c.ConvTTLMin, 5, 129600},
 	} {
 		if r.v < r.min || r.v > r.max {
 			return fmt.Errorf("%s=%d 超出允许范围 [%d, %d]", r.name, r.v, r.min, r.max)

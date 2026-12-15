@@ -11,20 +11,22 @@ import (
 func TestHydrogenRouting(t *testing.T) {
 	withPoolCookie(t)
 	for _, tc := range []struct {
-		name       string
+		label      string
 		think      int
 		wantHeader string
 	}{
-		{"gemini-4-hydrogen", 1, "CAEqEDU2ZmRkMTk5MzEyODE1ZTJ4AYABAQ=="},
-		{"gemini-4-hydrogen-thinking", 2, "CAEqEDU2ZmRkMTk5MzEyODE1ZTJ4AYABAg=="},
+		{"low", thinkingNormal, "CAEqEDU2ZmRkMTk5MzEyODE1ZTJ4AYABAQ=="},
+		{"medium", thinkingMedium, "CAEqEDU2ZmRkMTk5MzEyODE1ZTJ4AYABBA=="},
+		{"high", thinkingExtended, "CAEqEDU2ZmRkMTk5MzEyODE1ZTJ4AYABAg=="},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			name, mc, err := resolveModel(tc.name)
+		t.Run(tc.label, func(t *testing.T) {
+			name, mc, err := resolveModel("gemini-4-hydrogen")
 			if err != nil {
 				t.Fatal(err)
 			}
+			setThinkingWire(&mc, tc.think)
 			// Paid-account Hydrogen keeps the 3.8 Flash route (upstream #74).
-			if name != tc.name || mc.HexID != "56fdd199312815e2" || mc.Mode != 1 ||
+			if name != "gemini-4-hydrogen" || mc.HexID != "56fdd199312815e2" || mc.Mode != 1 ||
 				mc.thinkWire() != tc.think || mc.Upstream != "4 Hydrogen" {
 				t.Fatalf("unexpected Hydrogen route: name=%s config=%+v", name, mc)
 			}
@@ -56,7 +58,7 @@ func TestHydrogenCookieGateAndModelLists(t *testing.T) {
 			if signedIn {
 				withPoolCookie(t)
 			}
-			for _, name := range []string{"gemini-4-hydrogen", "gemini-4-hydrogen-thinking"} {
+			for _, name := range []string{"gemini-4-hydrogen"} {
 				_, _, err := resolveModel(name)
 				if signedIn && err != nil {
 					t.Fatalf("%s: %v", name, err)

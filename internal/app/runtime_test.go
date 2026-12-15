@@ -32,17 +32,25 @@ func TestThoughtsTokenMultiplierBounds(t *testing.T) {
 	cfg = defaultConfig()
 	cfg.DBPath = saved.DBPath
 	initRuntimeConfig()
-	if got := rtCfg().ThoughtsTokenMultiplier; got != 10 {
-		t.Fatalf("default ThoughtsTokenMultiplier=%d, want 10", got)
+	if got := rtCfg().ThoughtsTokenMultiplier; got != 3 {
+		t.Fatalf("default ThoughtsTokenMultiplier=%d, want 3", got)
+	}
+	if got := rtCfg().TaskThoughtsTokenMultiplier; got != 10 {
+		t.Fatalf("default TaskThoughtsTokenMultiplier=%d, want 10", got)
 	}
 	for _, tc := range []struct {
 		v  int
 		ok bool
-	}{{0, false}, {1, true}, {10, true}, {100, true}, {101, false}} {
+	}{{0, false}, {1, true}, {3, true}, {10, true}, {100, true}, {101, false}} {
 		c := rtCfg()
 		c.ThoughtsTokenMultiplier = tc.v
 		if err := validateRuntimeConfig(c); (err == nil) != tc.ok {
 			t.Errorf("thoughts_token_multiplier=%d: err=%v, want ok=%v", tc.v, err, tc.ok)
+		}
+		c2 := rtCfg()
+		c2.TaskThoughtsTokenMultiplier = tc.v
+		if err := validateRuntimeConfig(c2); (err == nil) != tc.ok {
+			t.Errorf("task_thoughts_token_multiplier=%d: err=%v, want ok=%v", tc.v, err, tc.ok)
 		}
 	}
 }
@@ -62,7 +70,7 @@ func TestAdminConfigPutPartialPayloadPreservesExistingFields(t *testing.T) {
 	}
 	got := rtCfg()
 	if got.RetryAttempts != 5 || !got.MultiTurn || !got.AutoDeleteConversation ||
-		got.ThoughtsTokenMultiplier != 10 || got.RotateIntervalMin != 20 {
+		got.ThoughtsTokenMultiplier != 3 || got.TaskThoughtsTokenMultiplier != 10 || got.RotateIntervalMin != 20 {
 		t.Fatalf("partial PUT wiped existing defaults: %+v", got)
 	}
 }

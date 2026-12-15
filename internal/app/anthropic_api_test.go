@@ -372,21 +372,30 @@ func TestAnthropicReviewRegressions(t *testing.T) {
 		t.Fatalf("uppercase IMAGE/PNG document url should normalize to image_url, got %#v", urlPart)
 	}
 
-	// 3. applyAnthropicThinkingOption: adaptive, disabled, ThinkWire reset, no-cookie guard
-	mcNoCookie := ModelConfig{HexID: hexFlash36, Thinking: false, ThinkWire: 1}
-	applyAnthropicThinkingOption(&mcNoCookie, json.RawMessage(`{"type":"adaptive"}`))
-	if mcNoCookie.Thinking {
-		t.Fatalf("thinking must not be enabled without cookie: %+v", mcNoCookie)
+	// 3. applyAnthropicThinkingOption: default medium, adaptive+effort, budget_tokens, disabled, no-cookie guard
+	mcNoCookie := ModelConfig{HexID: hexFlash36, Thinking: false, ThinkWire: 0}
+	applyAnthropicThinkingOption(&mcNoCookie, json.RawMessage(`{"type":"adaptive"}`), nil)
+	if mcNoCookie.thinkWire() != thinkingNormal {
+		t.Fatalf("thinking must stay normal without cookie: %+v", mcNoCookie)
 	}
 	addTestAccount(t, "anth_think_acct")
-	mcAdaptive := ModelConfig{HexID: hexFlash36, Thinking: false, ThinkWire: 1}
-	applyAnthropicThinkingOption(&mcAdaptive, json.RawMessage(`{"type":"adaptive"}`))
-	if !mcAdaptive.Thinking || mcAdaptive.ThinkWire != 0 {
-		t.Fatalf("adaptive with cookie should enable Thinking and clear ThinkWire, got %+v", mcAdaptive)
+	mcDefault := ModelConfig{HexID: hexNeon4}
+	applyAnthropicThinkingOption(&mcDefault, nil, nil)
+	if mcDefault.thinkWire() != thinkingMedium {
+		t.Fatalf("omitted thinking must default to medium (4), got %+v", mcDefault)
 	}
-	applyAnthropicThinkingOption(&mcAdaptive, json.RawMessage(`{"type":"disabled"}`))
-	if mcAdaptive.Thinking || mcAdaptive.ThinkWire != 0 {
-		t.Fatalf("disabled should clear Thinking and ThinkWire, got %+v", mcAdaptive)
+	mcAdaptive := ModelConfig{HexID: hexFlash36}
+	applyAnthropicThinkingOption(&mcAdaptive, json.RawMessage(`{"type":"adaptive"}`), json.RawMessage(`{"effort":"high"}`))
+	if mcAdaptive.thinkWire() != thinkingExtended || !mcAdaptive.Thinking {
+		t.Fatalf("adaptive+high should select high (2), got %+v", mcAdaptive)
+	}
+	applyAnthropicThinkingOption(&mcAdaptive, json.RawMessage(`{"type":"enabled","budget_tokens":4096}`), nil)
+	if mcAdaptive.thinkWire() != thinkingMedium {
+		t.Fatalf("enabled+4096 should select medium (4), got %+v", mcAdaptive)
+	}
+	applyAnthropicThinkingOption(&mcAdaptive, json.RawMessage(`{"type":"disabled"}`), nil)
+	if mcAdaptive.thinkWire() != thinkingNormal || mcAdaptive.Thinking {
+		t.Fatalf("disabled should select normal/off (1), got %+v", mcAdaptive)
 	}
 
 	// 4. requireAnthropicAPIKey returns Anthropic 401 authentication_error envelope

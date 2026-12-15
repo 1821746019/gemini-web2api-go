@@ -66,16 +66,10 @@ func TestModelHeader(t *testing.T) {
 	if len(hexes) != 6 {
 		t.Errorf("只应存在 6 个真模型 hex, got %d", len(hexes))
 	}
-	// 反过来：每个真 hex 都应该有一个 thinking 版
-	for _, base := range []string{hexFlash36, hexFlashLite, hexPro31, hexFlash38, hexArgon4, hexNeon4} {
-		found := false
-		for _, m := range Models {
-			if m.HexID == base && m.Thinking {
-				found = true
-			}
-		}
-		if !found {
-			t.Errorf("hex %s 缺 thinking 版", base)
+	// 单模型名策略：不再暴露 -thinking / -thinking-medium 后缀变体，思考档位由协议参数调节
+	for name := range Models {
+		if strings.Contains(name, "-thinking") {
+			t.Errorf("不应再暴露冗余思考后缀模型名: %s", name)
 		}
 	}
 }
@@ -290,8 +284,7 @@ func TestProHiddenWithoutCookie(t *testing.T) {
 	if _, _, err := resolveModel("gemini-3.8-flash"); err != nil {
 		t.Errorf("配了 cookie 时不该报错: %v", err)
 	}
-	for _, n := range []string{"gemini-3.6-flash-thinking", "gemini-3.5-flash-lite-thinking",
-		"gemini-4-hydrogen-thinking"} {
+	for _, n := range []string{"gemini-3.6-flash", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"} {
 		if _, ok := availableModels()[n]; !ok {
 			t.Errorf("配了 cookie 时应暴露 %s", n)
 		}
@@ -334,7 +327,7 @@ func TestRetiredModels(t *testing.T) {
 // 3.1 Pro 的位置现在是 4 Neon：老名字有 cookie 时照常可用，不再报下线。
 func TestPro31IsNeonAlias(t *testing.T) {
 	withPoolCookie(t)
-	for _, n := range []string{"gemini-3.1-pro", "gemini-3.1-pro-thinking", "gemini-4-neon", "gemini-4-neon-thinking"} {
+	for _, n := range []string{"gemini-3.1-pro", "gemini-4-neon"} {
 		if _, ok := availableModels()[n]; !ok {
 			t.Errorf("%s 应出现在列表里", n)
 		}
@@ -448,7 +441,9 @@ func TestAnonFirstEligible(t *testing.T) {
 	plain := Models["gemini-3.6-flash"]
 	pro := Models["gemini-3.1-pro"]
 	img := Models["gemini-image"]
-	think := Models["gemini-3.6-flash-thinking"]
+	think := Models["gemini-3.6-flash"]
+	think.ThinkWire = thinkingExtended
+	think.Thinking = true
 
 	set(false)
 	if anonFirstEligible(plain, false) {

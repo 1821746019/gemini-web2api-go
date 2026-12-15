@@ -35,6 +35,9 @@ func clearConvStore() {
 	convStore = map[string]*convState{}
 	convInFlight = map[string]*convFlight{}
 	convMu.Unlock()
+	if dbw != nil {
+		_, _ = dbw.Exec(`DELETE FROM conversations`)
+	}
 }
 
 func resetQuotaAndDowngrades(t *testing.T) {
@@ -544,7 +547,7 @@ func TestAdminCookieQuotaEndpointAndConfigModeCompat(t *testing.T) {
 		RetryAttempts: c.RetryAttempts, RetryDelaySec: c.RetryDelaySec, RequestTimeout: c.RequestTimeout,
 		DefaultModel: c.DefaultModel, PerIPConcurrent: c.PerIPConcurrent, PerIPRPM: c.PerIPRPM, PerIPRPH: c.PerIPRPH,
 		RetentionDays: c.RetentionDays, Impersonate: c.Impersonate, GeminiBL: c.GeminiBL,
-		ThoughtsTokenMultiplier: c.ThoughtsTokenMultiplier, ConvTTLMin: c.ConvTTLMin,
+		ThoughtsTokenMultiplier: c.ThoughtsTokenMultiplier, TaskThoughtsTokenMultiplier: c.TaskThoughtsTokenMultiplier, ConvTTLMin: c.ConvTTLMin,
 		StrictModelMode: "auto", StrictModelMinQuotaPct: 10,
 	}
 	normalizeStrictModelConfig(&rc)

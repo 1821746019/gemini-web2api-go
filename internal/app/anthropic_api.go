@@ -31,6 +31,7 @@ type anthropicRequest struct {
 	ToolChoice    json.RawMessage        `json:"tool_choice,omitempty"`
 	Stream        bool                   `json:"stream,omitempty"`
 	Thinking      json.RawMessage        `json:"thinking,omitempty"`
+	OutputConfig  json.RawMessage        `json:"output_config,omitempty"`
 	Metadata      *anthropicMetadata     `json:"metadata,omitempty"`
 	StopSequences []string               `json:"stop_sequences,omitempty"`
 	Extra         map[string]interface{} `json:"-"`
@@ -485,22 +486,20 @@ func parseToolInputObject(rawArgs string) (map[string]interface{}, string) {
 	return map[string]interface{}{}, "{}"
 }
 
-func anthropicOutputTokens(text, reasoning string, toolCalls []ToolCall) int {
+func anthropicOutputTokens(text, reasoning string, toolCalls []ToolCall, taskSession bool) int {
 	var parts []string
 	if clean := stripDataURLs(text); clean != "" {
 		parts = append(parts, clean)
-	}
-	if reasoning != "" {
-		parts = append(parts, reasoning)
 	}
 	for _, tc := range toolCalls {
 		_, argsJSON := parseToolInputObject(tc.Function.Arguments)
 		parts = append(parts, tc.Function.Name+" "+argsJSON)
 	}
-	if len(parts) == 0 {
-		return 0
+	out := 0
+	if len(parts) > 0 {
+		out = countTokens(strings.Join(parts, "\n"))
 	}
-	return countTokens(strings.Join(parts, "\n"))
+	return out + thoughtsTokenCount(reasoning, taskSession)
 }
 
 func writeAnthropicError(w http.ResponseWriter, status int, errType, msg string) {
@@ -791,32 +790,57 @@ func (s *anthropicSSEWriter) Fail(err error) {
 	})
 }
 
-func applyAnthropicThinkingOption(mc *ModelConfig, raw json.RawMessage) {
-	if mc == nil || mc.Tool != 0 || mc.HexID == hexFlashLite {
+func applyAnthropicThinkingOption(mc *ModelConfig, rawThinking, rawOutputConfig json.RawMessage) {
+	if mc == nil || !supportsThinkingTiers(*mc) {
 		return
 	}
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
-		return
+	var effort string
+	if trimmedCfg := strings.TrimSpace(string(rawOutputConfig)); trimmedCfg != "" && trimmedCfg != "null" {
+		var oc struct {
+			Effort string `json:"effort"`
+		}
+		if json.Unmarshal(rawOutputConfig, &oc) == nil {
+			effort = strings.TrimSpace(oc.Effort)
+		}
 	}
-	var opt struct {
-		Type string `json:"type"`
+	trimmed := strings.TrimSpace(string(rawThinking))
+	if trimmed != "" && trimmed != "null" {
+		var opt struct {
+			Type         string `json:"type"`
+			BudgetTokens *int   `json:"budget_tokens"`
+		}
+		if json.Unmarshal(rawThinking, &opt) == nil {
+			switch strings.ToLower(strings.TrimSpace(opt.Type)) {
+			case "disabled":
+				setThinkingWire(mc, thinkingNormal)
+				return
+			case "enabled", "adaptive":
+				if effort != "" {
+					if wire, ok := parseThinkingEffortLevel(effort); ok {
+						setThinkingWire(mc, wire)
+						return
+					}
+				}
+				if opt.BudgetTokens != nil {
+					setThinkingWire(mc, thinkingWireFromBudget(*opt.BudgetTokens))
+					return
+				}
+				if strings.ToLower(strings.TrimSpace(opt.Type)) == "enabled" {
+					setThinkingWire(mc, thinkingExtended)
+				} else {
+					setThinkingWire(mc, thinkingMedium)
+				}
+				return
+			}
+		}
 	}
-	if json.Unmarshal(raw, &opt) != nil {
-		return
-	}
-	switch strings.ToLower(strings.TrimSpace(opt.Type)) {
-	case "enabled", "adaptive":
-		// 扩展思考仅登录态生效；无 cookie 部署时不静默把免登录模型改坏成 502。
-		if !hasCookie() {
+	if effort != "" {
+		if wire, ok := parseThinkingEffortLevel(effort); ok {
+			setThinkingWire(mc, wire)
 			return
 		}
-		mc.Thinking = true
-		mc.ThinkWire = 0
-	case "disabled":
-		mc.Thinking = false
-		mc.ThinkWire = 0
 	}
+	applyDefaultThinkingTier(mc)
 }
 
 func handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
@@ -848,7 +872,7 @@ func handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, 400, "invalid_request_error", err.Error())
 		return
 	}
-	applyAnthropicThinkingOption(&modelCfg, req.Thinking)
+	applyAnthropicThinkingOption(&modelCfg, req.Thinking, req.OutputConfig)
 
 	messages, tools, toolChoice, err := anthropicToOpenAI(&req)
 	if err != nil {
@@ -932,11 +956,12 @@ func handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	if len(toolCalls) > 0 {
 		stopReason = "tool_use"
 	}
-	reasoning := ""
+	reasoning, taskSession := "", false
 	if res != nil {
 		reasoning = res.Reasoning
+		taskSession = res.TaskSession
 	}
-	outTokens := anthropicOutputTokens(text, reasoning, toolCalls)
+	outTokens := anthropicOutputTokens(text, reasoning, toolCalls, taskSession)
 	recordRequest("messages", modelName, prompt, text, res, 200, "", req.Stream)
 
 	if req.Stream {

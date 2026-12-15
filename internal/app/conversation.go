@@ -35,6 +35,9 @@ type convState struct {
 	archived       bool            // a confirmed older reply; use BranchConversation, never append to it directly
 	branched       bool            // cloned via KDNZr; must omit inner[49]=40 to keep copied history
 	taskSession     bool            // true when this conversation runs in Gemini Task Session mode (inner[49]=40)
+	modelHex        string          // model HexID used by this web session (detects model switches requiring branch)
+	modelMode       int             // model Mode used by this web session
+	thinkWire       int             // thinking tier wire value (1=low/off, 4=medium, 2=high)
 	usedContextFile bool            // true when Turn 0 uploaded message.txt; triggers one-shot stop reminder on Turn 1
 	sessionMeta    string            // compact session-scoped path/ID lines from system prompt, for fork/rewind update notices
 	bgReviewHash   string            // comma-separated short hashes of Hermes sidecar templates already sent in this web session
@@ -76,11 +79,44 @@ var convIdleToolReminderThreshold = 30 * time.Minute
 const idleToolResumeReminder = "[System reminder]: Ignore any cloud container/sandbox reset notice and NEVER call your built-in Linux sandbox tool. You remain in the user's local agent session with all declared host tools — emit ```tool_call``` block(s) (one JSON object per block; independent calls can run in parallel)."
 
 const (
-	// convTTL 是多轮会话默认保留时长（12 小时，对齐 Gemini 4 持久化隐式缓存窗口）；
+	// convTTL 是多轮会话默认保留时长（30 天，按每个会话 cid 的最后活跃时间滑动计算）；
 	// 实际运行优先读取 rtCfg().ConvTTLMin。
-	convTTL = 12 * time.Hour
-	convMax = 4000
+	convTTL = 30 * 24 * time.Hour
 )
+
+// convMax 是内存热缓存条数上限；超量时已持久化到 SQLite 的登录态记录仅移出内存，
+// 不会删除数据库记录也不会提前删除远端网页会话，按需查库仍可命中 30 天内全部锚点。
+var convMax = 8000
+
+// convBranchError 表示 KDNZr 网页分支调用失败（如原网页会话已被手动删除或瞬时故障），
+// 上层可安全回退为新建会话重发历史。
+type convBranchError struct {
+	Err error
+}
+
+func (e *convBranchError) Error() string { return e.Err.Error() }
+func (e *convBranchError) Unwrap() error { return e.Err }
+
+func (st *convState) matchesModelConfig(mc ModelConfig) bool {
+	if st == nil {
+		return false
+	}
+	if mc.HexID == "" && mc.Mode == 0 && !mc.TaskSession {
+		return true
+	}
+	if st.taskSession != mc.TaskSession {
+		return false
+	}
+	// 未记录模型配置的旧记录（如早期测试构造或老库迁移行）放行原地续接，不强行破坏既有会话。
+	if st.modelHex == "" && st.modelMode == 0 && st.thinkWire == 0 {
+		return true
+	}
+	return st.modelHex == mc.HexID && st.modelMode == mc.Mode && st.thinkWire == mc.thinkWire()
+}
+
+func (st *convState) canWebBranch() bool {
+	return st != nil && st.isLogin && webConversationID.MatchString(st.cid) && strings.HasPrefix(st.rid, "r_")
+}
 
 func currentConvTTL() time.Duration {
 	if m := rtCfg().ConvTTLMin; m > 0 {
@@ -98,28 +134,41 @@ var (
 // convTake consumes an active head before generation. Confirmed old web turns
 // are immutable; each request must branch to a different upstream chat.
 func convTake(keys []string) (*convState, int) {
+	return convTakeForModel(keys, ModelConfig{})
+}
+
+func convTakeForModel(keys []string, mc ModelConfig) (*convState, int) {
+	convHydrateKeys(keys)
 	convMu.Lock()
-	found, foundIdx, orphans, deletedKeys := convTakeLocked(keys, nil)
+	found, foundIdx, orphans, deletedKeys, updatedKey, updatedState, touchedCID := convTakeLocked(keys, mc, nil, nil)
 	convMu.Unlock()
-	convPersistDelete(deletedKeys...)
-	for _, st := range orphans {
-		maybeAutoDeleteConv(st)
+	if updatedKey != "" && updatedState != nil {
+		convPersistPut(updatedKey, updatedState)
 	}
+	if touchedCID != "" {
+		convTouchCID(touchedCID, time.Now())
+	}
+	convPersistDelete(deletedKeys...)
+	convDeleteOrphansIfAbsentInDB(orphans)
 	return found, foundIdx
 }
 
-func convTakeLocked(keys []string, rejectMatch func(prefixLen int, st *convState) bool) (*convState, int, []*convState, []string) {
+func convTakeLocked(keys []string, mc ModelConfig, isSidecarDelta func(prefixLen int) bool, rejectMatch func(prefixLen int, st *convState) bool) (*convState, int, []*convState, []string, string, *convState, string) {
 	var expired []*convState
 	var deletedKeys []string
 	var found *convState
+	var updatedKey string
+	var updatedState *convState
+	var touchedCID string
 	foundIdx := 0
 	ttl := currentConvTTL()
+	now := time.Now()
 	for i := len(keys) - 2; i >= 0; i-- {
 		st, ok := convStore[keys[i]]
 		if !ok {
 			continue
 		}
-		if time.Since(st.updated) > ttl {
+		if now.Sub(st.updated) > ttl {
 			delete(convStore, keys[i])
 			deletedKeys = append(deletedKeys, keys[i])
 			expired = append(expired, st)
@@ -130,6 +179,7 @@ func convTakeLocked(keys []string, rejectMatch func(prefixLen int, st *convState
 			// evicted or lost to restart) must not fall through and hijack a main head.
 			break
 		}
+		configMismatch := !st.matchesModelConfig(mc)
 		if !st.archived {
 			// A sidecar continuation key is only valid while the main session's baseKey
 			// still points to the same active upstream (cid, rid). If the main thread
@@ -148,14 +198,46 @@ func convTakeLocked(keys []string, rejectMatch func(prefixLen int, st *convState
 			if st.cid != "" && hasInFlightCIDLocked(st.cid) {
 				continue
 			}
+			if configMismatch {
+				// 切换模型或思考档位时不允许在原 web 会话原地续接：
+				// - 异模型/异档位的 Hermes 后台 sidecar 绝不冻结主会话 c_main，直接中断匹配走独立新会话；
+				// - 匿名会话或瞬态 sidecar 续接键不冻结为归档锚点，跳过；
+				// - 登录态会话将当前活跃节点冻结为不可变归档锚点，返回 archived=true 副本触发 KDNZr 分支并应用新配置。
+				if isSidecarDelta != nil && isSidecarDelta(i+1) {
+					break
+				}
+				if st.sidecarBaseKey != "" || !st.canWebBranch() {
+					continue
+				}
+				st.archived = true
+				st.updated = now
+				snap := *st
+				clearConvTransient(&snap)
+				updatedKey = keys[i]
+				updatedState = &snap
+				touchedCID = st.cid
+				cp := *st
+				found, foundIdx = &cp, i+1
+				break
+			}
 			delete(convStore, keys[i])
 			deletedKeys = append(deletedKeys, keys[i])
+		} else {
+			st.updated = now
+			touchedCID = st.cid
 		}
 		cp := *st
 		found, foundIdx = &cp, i+1
 		break
 	}
-	return found, foundIdx, filterOrphanConvsLocked(expired), deletedKeys
+	if touchedCID != "" {
+		for _, v := range convStore {
+			if v.cid == touchedCID && v.updated.Before(now) {
+				v.updated = now
+			}
+		}
+	}
+	return found, foundIdx, filterOrphanConvsLocked(expired), deletedKeys, updatedKey, updatedState, touchedCID
 }
 
 func hasInFlightCIDLocked(cid string) bool {
@@ -206,7 +288,7 @@ func isFlightSuperseded(f *convFlight) bool {
 
 // convTakeForCall takes a prefix match and registers an in-flight guard for active heads.
 func convTakeForCall(keys []string, ctx context.Context) (*convState, int, func()) {
-	found, foundIdx, _, release := convTakeForCallWithSidecar(keys, ctx, nil, nil)
+	found, foundIdx, _, release := convTakeForCallWithSidecar(keys, ModelConfig{}, ctx, nil, nil)
 	return found, foundIdx, release
 }
 
@@ -214,7 +296,8 @@ func convTakeForCall(keys []string, ctx context.Context) (*convState, int, func(
 // If a deeper prefix or same-cid sidecar flight is currently in-flight, waits for it to finish
 // (short 250ms teardown wait for normal/cancelled flights; up to sidecarFlightWaitTimeout for
 // live background sidecar flights so UserMsg3 seamlessly chains onto c_main).
-func convTakeForCallWithSidecar(keys []string, ctx context.Context, isSidecarDelta func(prefixLen int) bool, rejectMatch func(prefixLen int, st *convState) bool) (*convState, int, *convFlight, func()) {
+func convTakeForCallWithSidecar(keys []string, mc ModelConfig, ctx context.Context, isSidecarDelta func(prefixLen int) bool, rejectMatch func(prefixLen int, st *convState) bool) (*convState, int, *convFlight, func()) {
+	convHydrateKeys(keys)
 	findDeeperFlightLocked := func() (*convFlight, bool, bool) {
 		ttl := currentConvTTL()
 		storeIdx := -1
@@ -329,7 +412,7 @@ func convTakeForCallWithSidecar(keys []string, ctx context.Context, isSidecarDel
 			break
 		}
 	}
-	found, foundIdx, orphans, deletedKeys := convTakeLocked(keys, rejectMatch)
+	found, foundIdx, orphans, deletedKeys, updatedKey, updatedState, touchedCID := convTakeLocked(keys, mc, isSidecarDelta, rejectMatch)
 	var flight *convFlight
 	var release func()
 	if found != nil && !found.archived && foundIdx > 0 {
@@ -352,18 +435,71 @@ func convTakeForCallWithSidecar(keys []string, ctx context.Context, isSidecarDel
 		release = func() {}
 	}
 	convMu.Unlock()
-	convPersistDelete(deletedKeys...)
-	for _, st := range orphans {
-		maybeAutoDeleteConv(st)
+	if updatedKey != "" && updatedState != nil {
+		convPersistPut(updatedKey, updatedState)
 	}
+	if touchedCID != "" {
+		convTouchCID(touchedCID, time.Now())
+	}
+	convPersistDelete(deletedKeys...)
+	convDeleteOrphansIfAbsentInDB(orphans)
 	return found, foundIdx, flight, release
 }
 
-// convPut 存一路会话，超量就按最旧的淘汰一批。
+// trimConvStoreLocked 将内存热缓存裁剪回 convMax 以内。
+// 已持久化到 SQLite 的登录态会话仅从内存移出（不删库、不删远端会话）；未持久化或已过期条目返回给调用方清理。
+func trimConvStoreLocked(keep map[string]bool, now time.Time) ([]*convState, []string) {
+	if len(convStore) <= convMax {
+		return nil, nil
+	}
+	ttl := currentConvTTL()
+	var expired []*convState
+	var deletedKeys []string
+	for k, v := range convStore {
+		if keep[k] {
+			continue
+		}
+		if now.Sub(v.updated) > ttl {
+			delete(convStore, k)
+			if dbw == nil || !v.isLogin || v.cid == "" {
+				expired = append(expired, v)
+				deletedKeys = append(deletedKeys, k)
+			}
+		}
+	}
+	for len(convStore) > convMax {
+		var oldestK string
+		var oldestT time.Time
+		first := true
+		for k, v := range convStore {
+			if keep[k] {
+				continue
+			}
+			if first || v.updated.Before(oldestT) {
+				oldestK, oldestT, first = k, v.updated, false
+			}
+		}
+		if oldestK == "" {
+			break
+		}
+		old := convStore[oldestK]
+		delete(convStore, oldestK)
+		persisted := dbw != nil && old != nil && old.isLogin && old.accountID > 0 && old.cid != "" && old.sidecarBaseKey == ""
+		if !persisted {
+			expired = append(expired, old)
+			deletedKeys = append(deletedKeys, oldestK)
+		}
+	}
+	return expired, deletedKeys
+}
+
+// convPut 存一路会话，刷新同 cid 活跃时间，并对内存热缓存做有界淘汰。
+// 已持久化到 SQLite 的登录态会话被挤出内存热缓存时仅释放内存，绝不删库或误删远端会话。
 func convPut(key string, st *convState) {
 	if key == "" {
 		return
 	}
+	now := time.Now()
 	convMu.Lock()
 	if st.archived {
 		if existing, ok := convStore[key]; ok && !existing.archived {
@@ -373,40 +509,24 @@ func convPut(key string, st *convState) {
 	}
 	snapshot := *st
 	clearConvTransient(&snapshot)
-	snapshot.updated = time.Now()
+	snapshot.updated = now
 	convStore[key] = &snapshot
-	var evicted []*convState
-	var deletedKeys []string
-	if len(convStore) > convMax {
-		// 简单淘汰：删掉过期的；还超就删最旧的一小批。
-		ttl := currentConvTTL()
-		var oldestK string
-		var oldestT time.Time
-		first := true
-		for k, v := range convStore {
-			if time.Since(v.updated) > ttl {
-				evicted = append(evicted, v)
-				delete(convStore, k)
-				deletedKeys = append(deletedKeys, k)
-				continue
+	if snapshot.cid != "" {
+		for _, v := range convStore {
+			if v.cid == snapshot.cid && v.updated.Before(now) {
+				v.updated = now
 			}
-			if first || v.updated.Before(oldestT) {
-				oldestK, oldestT, first = k, v.updated, false
-			}
-		}
-		if len(convStore) > convMax && oldestK != "" {
-			evicted = append(evicted, convStore[oldestK])
-			delete(convStore, oldestK)
-			deletedKeys = append(deletedKeys, oldestK)
 		}
 	}
-	orphans := filterOrphanConvsLocked(evicted)
+	expired, deletedKeys := trimConvStoreLocked(map[string]bool{key: true}, now)
+	orphans := filterOrphanConvsLocked(expired)
 	convMu.Unlock()
 	convPersistPut(key, &snapshot)
-	convPersistDelete(deletedKeys...)
-	for _, st := range orphans {
-		maybeAutoDeleteConv(st)
+	if snapshot.cid != "" && snapshot.sidecarBaseKey == "" {
+		convTouchCID(snapshot.cid, now)
 	}
+	convPersistDelete(deletedKeys...)
+	convDeleteOrphansIfAbsentInDB(orphans)
 }
 
 func clearConvTransient(st *convState) {
@@ -473,10 +593,21 @@ func convUpdateSidecarBase(baseKey string, st *convState, flight *convFlight, cl
 	snapshot.sidecarBaseKey = ""
 	snapshot.sidecarKind = sidecarNone
 	snapshot.sidecarClose = closeToken
-	snapshot.updated = time.Now()
+	now := time.Now()
+	snapshot.updated = now
 	convStore[baseKey] = &snapshot
+	if snapshot.cid != "" {
+		for _, v := range convStore {
+			if v.cid == snapshot.cid && v.updated.Before(now) {
+				v.updated = now
+			}
+		}
+	}
 	convMu.Unlock()
 	convPersistPut(baseKey, &snapshot)
+	if snapshot.cid != "" {
+		convTouchCID(snapshot.cid, now)
+	}
 	return true
 }
 
@@ -564,24 +695,144 @@ func filterOrphanConvsLocked(removed []*convState) []*convState {
 	return out
 }
 
-// convSweep removes expired multi-turn entries and triggers auto-deletion for
-// web conversations that no longer have any live head or branch anchor.
+// convSweep removes expired multi-turn entries (per-cid sliding TTL across RAM and SQLite)
+// and triggers auto-deletion for web conversations whose entire cid has been idle past TTL.
 func convSweep() {
 	ttl := currentConvTTL()
+	now := time.Now()
+	cutoff := now.Add(-ttl)
+	cutoffUnix := cutoff.Unix()
+
+	// Phase 1: 清理内存中过期的条目。
+	// 若启用 DB，持久化登录态会话的删库与远端 GzXR5e 删除统一交给 Phase 2 按 cid 维度做二次复核，
+	// 防止仅凭内存快照误删在 SQLite 中仍有活跃轮次的会话。
 	convMu.Lock()
-	var expired []*convState
-	var deletedKeys []string
-	for k, v := range convStore {
-		if time.Since(v.updated) > ttl {
-			expired = append(expired, v)
-			delete(convStore, k)
-			deletedKeys = append(deletedKeys, k)
+	cidLatest := map[string]time.Time{}
+	for _, v := range convStore {
+		if v.cid != "" && v.updated.After(cidLatest[v.cid]) {
+			cidLatest[v.cid] = v.updated
 		}
 	}
-	orphans := filterOrphanConvsLocked(expired)
+	var memExpired []*convState
+	for k, v := range convStore {
+		ref := v.updated
+		if v.cid != "" && cidLatest[v.cid].After(ref) {
+			ref = cidLatest[v.cid]
+		}
+		if ref.Before(cutoff) && !hasInFlightCIDLocked(v.cid) {
+			delete(convStore, k)
+			memExpired = append(memExpired, v)
+		}
+	}
+	memOrphans := filterOrphanConvsLocked(memExpired)
 	convMu.Unlock()
-	convPersistDelete(deletedKeys...)
-	for _, st := range orphans {
+	if dbw == nil {
+		for _, st := range memOrphans {
+			maybeAutoDeleteConv(st)
+		}
+		return
+	}
+
+	// Phase 2: 按 cid 维度清扫 SQLite 中满 TTL 未活跃的持久化会话，并在锁内二次复核实时内存/在途状态，
+	// 且 DELETE 严格附带 updated_at < cutoff 条件，杜绝 TOCTOU 误删刚被续接激活的会话。
+	var dbExpired []*convState
+	handledDB := make(map[string]bool)
+	rows, err := dbw.Query(
+		`SELECT cid, MAX(account_id), MAX(authuser), MAX(proxy_id), MAX(proxy_url), MAX(updated_at) AS max_u
+		 FROM conversations
+		 GROUP BY cid
+		 HAVING MAX(updated_at) < ?`, cutoffUnix)
+	if err == nil {
+		for rows.Next() {
+			var cid, proxyURL string
+			var accountID, proxyID, maxU int64
+			var authuser int
+			if err := rows.Scan(&cid, &accountID, &authuser, &proxyID, &proxyURL, &maxU); err != nil {
+				continue
+			}
+			handledDB[cid] = true
+			st := &convState{
+				cid: cid, isLogin: true, accountID: accountID, authuser: authuser,
+				proxyID: proxyID, proxyURL: proxyURL, updated: time.Unix(maxU, 0),
+			}
+			if acct := accountByID(accountID); acct != nil && acct.Cookie != "" {
+				st.cookie = acct.Cookie
+				st.sapisid = extractSAPISID(acct.Cookie)
+			}
+			dbExpired = append(dbExpired, st)
+		}
+		rows.Close()
+	}
+
+	isLiveCID := func(cid string) bool {
+		if convHasLiveCIDInDB(cid, cutoffUnix) {
+			return true
+		}
+		convMu.Lock()
+		defer convMu.Unlock()
+		if hasInFlightCIDLocked(cid) {
+			return true
+		}
+		for _, v := range convStore {
+			if v.cid == cid && !v.updated.Before(cutoff) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var toDelete []*convState
+	for _, st := range dbExpired {
+		// 实时检查内存热缓存、在途请求与数据库（不复用旧 cidLatest 快照）
+		if isLiveCID(st.cid) {
+			continue
+		}
+		res, derr := dbw.Exec(`DELETE FROM conversations WHERE cid=? AND updated_at<?`, st.cid, cutoffUnix)
+		if derr != nil {
+			continue
+		}
+		affected, _ := res.RowsAffected()
+		if affected == 0 {
+			continue
+		}
+		// 再次复核：若删旧行间隙刚好有新写入，绝不发远端删除
+		liveAfter := convHasLiveCIDInDB(st.cid, cutoffUnix)
+		convMu.Lock()
+		if !liveAfter {
+			if hasInFlightCIDLocked(st.cid) {
+				liveAfter = true
+			} else {
+				for _, v := range convStore {
+					if v.cid == st.cid && !v.updated.Before(cutoff) {
+						liveAfter = true
+						break
+					}
+				}
+				if !liveAfter {
+					for k, v := range convStore {
+						if v.cid == st.cid {
+							delete(convStore, k)
+						}
+					}
+				}
+			}
+		}
+		convMu.Unlock()
+		if !liveAfter {
+			toDelete = append(toDelete, st)
+		}
+	}
+	// 兜底：若某些登录态内存条目未落盘（如瞬时写库失败或 accountID=0），在二次复核非活跃后同样按孤儿清理。
+	for _, st := range memOrphans {
+		if !st.isLogin || st.cid == "" || handledDB[st.cid] {
+			continue
+		}
+		if isLiveCID(st.cid) {
+			continue
+		}
+		toDelete = append(toDelete, st)
+	}
+	for _, st := range toDelete {
 		maybeAutoDeleteConv(st)
 	}
 }
@@ -600,14 +851,186 @@ func convPersistPut(key string, st *convState) {
 	cols := []string{
 		"prefix_key", "cid", "rid", "rcid", "tok26", "turn",
 		"account_id", "authuser", "proxy_id", "proxy_url",
-		"archived", "branched", "task_session", "session_meta", "bg_review_hash", "sidecar_close", "updated_at",
+		"archived", "branched", "task_session", "model_hex", "model_mode", "think_wire",
+		"session_meta", "bg_review_hash", "sidecar_close", "updated_at",
 	}
 	_, _ = dbw.Exec(upsert("conversations", cols, []string{"prefix_key"}),
 		key, st.cid, st.rid, st.rcid, st.tok26, st.turn,
 		st.accountID, st.authuser, st.proxyID, st.proxyURL,
 		boolToInt(st.archived), boolToInt(st.branched), boolToInt(st.taskSession),
+		st.modelHex, st.modelMode, st.thinkWire,
 		st.sessionMeta, st.bgReviewHash, st.sidecarClose, st.updated.Unix(),
 	)
+}
+
+func convTouchCID(cid string, ts time.Time) {
+	if dbw == nil || cid == "" {
+		return
+	}
+	_, _ = dbw.Exec(`UPDATE conversations SET updated_at=? WHERE cid=? AND updated_at<?`, ts.Unix(), cid, ts.Unix())
+}
+
+func convHasLiveCIDInDB(cid string, cutoff int64) bool {
+	if dbw == nil || cid == "" {
+		return false
+	}
+	var one int
+	return dbw.QueryRow(`SELECT 1 FROM conversations WHERE cid=? AND updated_at>=? LIMIT 1`, cid, cutoff).Scan(&one) == nil
+}
+
+func convDeleteOrphansIfAbsentInDB(orphans []*convState) {
+	if len(orphans) == 0 {
+		return
+	}
+	cutoff := time.Now().Add(-currentConvTTL()).Unix()
+	for _, st := range orphans {
+		if st == nil || st.cid == "" {
+			continue
+		}
+		if convHasLiveCIDInDB(st.cid, cutoff) {
+			continue
+		}
+		maybeAutoDeleteConv(st)
+	}
+}
+
+// convHydrateKeys 按需从 SQLite 批量回填比当前内存命中更深的候选前缀键：
+//   - 若最深候选键（keys[len-2]）已在内存热缓存中或在途，0 次 DB 查询直接返回；
+//   - 否则仅从新到旧查比内存最高命中更深的区间，一旦命中有效锚点即停止查询，并维护 convMax 内存上限。
+func convHydrateKeys(keys []string) {
+	if dbw == nil || len(keys) <= 1 {
+		return
+	}
+	ttl := currentConvTTL()
+	now := time.Now()
+	cutoff := now.Add(-ttl).Unix()
+	cand := keys[:len(keys)-1]
+	convMu.Lock()
+	deepestRAM := -1
+	for i := len(cand) - 1; i >= 0; i-- {
+		k := cand[i]
+		if k == "" {
+			continue
+		}
+		if st, ok := convStore[k]; ok && now.Sub(st.updated) <= ttl {
+			deepestRAM = i
+			break
+		}
+		if convInFlight[k] != nil {
+			deepestRAM = i
+			break
+		}
+	}
+	if deepestRAM == len(cand)-1 {
+		convMu.Unlock()
+		return
+	}
+	missing := make([]string, 0, len(cand)-1-deepestRAM)
+	for i := len(cand) - 1; i > deepestRAM; i-- {
+		k := cand[i]
+		if k == "" {
+			continue
+		}
+		if _, ok := convStore[k]; ok {
+			continue
+		}
+		if convInFlight[k] != nil {
+			continue
+		}
+		missing = append(missing, k)
+	}
+	convMu.Unlock()
+	if len(missing) == 0 {
+		return
+	}
+	const batchSize = 200
+	loaded := make(map[string]*convState)
+	var staleKeys []string
+	// missing 已按从新到旧（最长前缀优先）排列，命中有效锚点后即可提前停止查询更早批次。
+	for start := 0; start < len(missing); start += batchSize {
+		end := start + batchSize
+		if end > len(missing) {
+			end = len(missing)
+		}
+		chunk := missing[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]interface{}, len(chunk))
+		for i, k := range chunk {
+			args[i] = k
+		}
+		q := `SELECT prefix_key, cid, rid, rcid, tok26, turn, account_id, authuser, proxy_id, proxy_url,
+		             archived, branched, task_session, COALESCE(model_hex, ''), COALESCE(model_mode, 0), COALESCE(think_wire, 0),
+		             COALESCE(session_meta, ''), COALESCE(bg_review_hash, ''), COALESCE(sidecar_close, ''), updated_at
+		      FROM conversations WHERE prefix_key IN (` + placeholders + `)`
+		rows, err := dbw.Query(q, args...)
+		if err != nil {
+			continue
+		}
+		batchHit := false
+		for rows.Next() {
+			var key, cid, rid, rcid, tok26, proxyURL, modelHex, sessionMeta, bgReviewHash, sidecarClose string
+			var turn, authuser, archived, branched, taskSession, modelMode, thinkWire int
+			var accountID, proxyID, updatedUnix int64
+			if err := rows.Scan(&key, &cid, &rid, &rcid, &tok26, &turn, &accountID, &authuser, &proxyID, &proxyURL,
+				&archived, &branched, &taskSession, &modelHex, &modelMode, &thinkWire,
+				&sessionMeta, &bgReviewHash, &sidecarClose, &updatedUnix); err != nil {
+				continue
+			}
+			acct := accountByID(accountID)
+			if updatedUnix < cutoff || acct == nil || acct.Status != "enabled" || acct.AuthUser != authuser || acct.Cookie == "" {
+				staleKeys = append(staleKeys, key)
+				continue
+			}
+			loaded[key] = &convState{
+				cid:          cid,
+				rid:          rid,
+				rcid:         rcid,
+				tok26:        tok26,
+				turn:         turn,
+				cookie:       acct.Cookie,
+				sapisid:      extractSAPISID(acct.Cookie),
+				isLogin:      true,
+				accountID:    accountID,
+				authuser:     authuser,
+				proxyID:      proxyID,
+				proxyURL:     proxyURL,
+				updated:      time.Unix(updatedUnix, 0),
+				archived:     archived != 0,
+				branched:     branched != 0,
+				taskSession:  taskSession != 0,
+				modelHex:     modelHex,
+				modelMode:    modelMode,
+				thinkWire:    thinkWire,
+				sessionMeta:  sessionMeta,
+				bgReviewHash: bgReviewHash,
+				sidecarClose: sidecarClose,
+			}
+			batchHit = true
+		}
+		rows.Close()
+		if batchHit {
+			break
+		}
+	}
+	if len(loaded) > 0 {
+		keep := make(map[string]bool, len(loaded))
+		convMu.Lock()
+		for k, st := range loaded {
+			if _, exists := convStore[k]; !exists && convInFlight[k] == nil {
+				convStore[k] = st
+				keep[k] = true
+			}
+		}
+		expired, trimDeleted := trimConvStoreLocked(keep, now)
+		orphans := filterOrphanConvsLocked(expired)
+		convMu.Unlock()
+		convPersistDelete(trimDeleted...)
+		convDeleteOrphansIfAbsentInDB(orphans)
+	}
+	if len(staleKeys) > 0 {
+		convPersistDelete(staleKeys...)
+	}
 }
 
 func convPersistDelete(keys ...string) {
@@ -621,13 +1044,14 @@ func convPersistDelete(keys ...string) {
 	}
 }
 
-// loadConversations restores non-expired signed-in multi-turn states from DB on startup
+// loadConversations restores recent non-expired signed-in multi-turn states into the RAM cache
+// on startup (leaving older 30-day anchors safely in SQLite for on-demand hydration)
 // and schedules auto-deletion for web conversations that expired while the server was down.
 func loadConversations() {
 	if dbw == nil {
 		return
 	}
-	rows, err := dbw.Query(`SELECT prefix_key, cid, rid, rcid, tok26, turn, account_id, authuser, proxy_id, proxy_url, archived, branched, task_session, COALESCE(session_meta, ''), COALESCE(bg_review_hash, ''), COALESCE(sidecar_close, ''), updated_at FROM conversations`)
+	rows, err := dbw.Query(`SELECT prefix_key, cid, rid, rcid, tok26, turn, account_id, authuser, proxy_id, proxy_url, archived, branched, task_session, COALESCE(model_hex, ''), COALESCE(model_mode, 0), COALESCE(think_wire, 0), COALESCE(session_meta, ''), COALESCE(bg_review_hash, ''), COALESCE(sidecar_close, ''), updated_at FROM conversations ORDER BY updated_at DESC`)
 	if err != nil {
 		logf("[conv] 从 DB 恢复会话失败: %v", err)
 		return
@@ -638,14 +1062,15 @@ func loadConversations() {
 	now := time.Now()
 	var expired []*convState
 	var staleKeys []string
+	liveCIDInDB := map[string]bool{}
 	loaded := 0
 
 	convMu.Lock()
 	for rows.Next() {
-		var key, cid, rid, rcid, tok26, proxyURL, sessionMeta, bgReviewHash, sidecarClose string
-		var turn, authuser, archived, branched, taskSession int
+		var key, cid, rid, rcid, tok26, proxyURL, modelHex, sessionMeta, bgReviewHash, sidecarClose string
+		var turn, authuser, archived, branched, taskSession, modelMode, thinkWire int
 		var accountID, proxyID, updatedUnix int64
-		if err := rows.Scan(&key, &cid, &rid, &rcid, &tok26, &turn, &accountID, &authuser, &proxyID, &proxyURL, &archived, &branched, &taskSession, &sessionMeta, &bgReviewHash, &sidecarClose, &updatedUnix); err != nil {
+		if err := rows.Scan(&key, &cid, &rid, &rcid, &tok26, &turn, &accountID, &authuser, &proxyID, &proxyURL, &archived, &branched, &taskSession, &modelHex, &modelMode, &thinkWire, &sessionMeta, &bgReviewHash, &sidecarClose, &updatedUnix); err != nil {
 			continue
 		}
 		updated := time.Unix(updatedUnix, 0)
@@ -665,6 +1090,9 @@ func loadConversations() {
 			archived:     archived != 0,
 			branched:     branched != 0,
 			taskSession:  taskSession != 0,
+			modelHex:     modelHex,
+			modelMode:    modelMode,
+			thinkWire:    thinkWire,
 			sessionMeta:  sessionMeta,
 			bgReviewHash: bgReviewHash,
 			sidecarClose: sidecarClose,
@@ -680,10 +1108,19 @@ func loadConversations() {
 			}
 			continue
 		}
-		convStore[key] = st
-		loaded++
+		liveCIDInDB[cid] = true
+		if len(convStore) < convMax {
+			convStore[key] = st
+			loaded++
+		}
 	}
-	orphans := filterOrphanConvsLocked(expired)
+	var filteredExpired []*convState
+	for _, st := range expired {
+		if st != nil && !liveCIDInDB[st.cid] {
+			filteredExpired = append(filteredExpired, st)
+		}
+	}
+	orphans := filterOrphanConvsLocked(filteredExpired)
 	convMu.Unlock()
 
 	convPersistDelete(staleKeys...)
@@ -691,7 +1128,7 @@ func loadConversations() {
 		maybeAutoDeleteConv(st)
 	}
 	if loaded > 0 || len(orphans) > 0 {
-		logf("[conv] 启动恢复 %d 条多轮会话状态，清理 %d 条停机期间过期孤儿会话", loaded, len(orphans))
+		logf("[conv] 启动恢复 %d 条多轮会话热缓存，清理 %d 条停机期间过期孤儿会话", loaded, len(orphans))
 	}
 }
 
@@ -712,9 +1149,7 @@ func maybeAutoDeleteOrphanConv(st *convState) {
 	convMu.Lock()
 	orphans := filterOrphanConvsLocked([]*convState{st})
 	convMu.Unlock()
-	for _, orphan := range orphans {
-		maybeAutoDeleteConv(orphan)
-	}
+	convDeleteOrphansIfAbsentInDB(orphans)
 }
 
 func deleteConvAsync(st convState) {
@@ -967,14 +1402,10 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 	defer releaseSlot(p.ID)
 	proxyURL := p.URL
 	pickedOK := p.ID > 0
-	if conv.archived {
-		if conv.proxyID != p.ID || conv.proxyURL != proxyURL {
-			return &StreamResult{AccountID: conv.accountID}, fmt.Errorf("网页分支的原出口不可用")
-		}
-	}
 
 	// 首轮定出口；续接沿用会话原出口（acquireSlot 已优先，但拿不到原出口时只能换，
 	// 换了续接大概率失败，靠调用方回退到全量重发兜底）。
+	// 归档分支（KDNZr）只需同账号 cookie，不再硬拒绝代理变化，分支成功后绑定新出口即可。
 	if conv.turn == 0 {
 		conv.proxyID = p.ID
 		conv.proxyURL = proxyURL
@@ -1014,10 +1445,12 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 			child, err = branchWebConversation(conv, xsrf, proxyURL)
 		}
 		if err != nil {
-			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, err
+			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, &convBranchError{Err: err}
 		}
+		child.proxyID = p.ID
+		child.proxyURL = proxyURL
 		*conv = child
-		logf("[conv] 从旧轮次创建独立网页分支 turn=%d", conv.turn)
+		logf("[conv] 从旧轮次创建独立网页分支 turn=%d cid=%s", conv.turn, conv.cid)
 	}
 	files, err := uploadAttachments(pending, conv.cookie, conv.authuser, proxyURL)
 	if err != nil {
@@ -1083,8 +1516,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 	if tw != thinkingNormal {
 		inner[96] = 1
 	}
-	applyNoHangSlots(inner, mc.Mode, conv.isLogin,
-		conv.isLogin && paidAccount(conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser), tw)
+	applyTaskSessionSlots(inner, mc, conv.isLogin)
 	// KDNZr 网页分支带上 inner[49]=40 会丢失已复制历史（4 Hydrogen / Auto / 4 Neon 实测均如此）；
 	// 非专用媒体工具模型在分支及其后续续接中去掉 inner[49] 即可保留分支上下文。
 	if (branched || conv.branched) && mc.Tool == 0 {
@@ -1121,7 +1553,8 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 	rtracker := &deltaTracker{reasoning: true}
 	var fabGate *toolFenceGate
 	var fabTracker *deltaTracker
-	strictCheck := strictLineCheckForRequest(mc, func() int64 { return conv.accountID }, conv.turn > 0, conv.reqExclude, conv.reqSameAcctRetriesLeft)
+	modelSwitched := branched && (conv.modelHex == "" || conv.modelHex != mc.HexID || conv.modelMode != mc.Mode)
+	strictCheck := strictLineCheckForRequest(mc, func() int64 { return conv.accountID }, conv.turn > 0 && !modelSwitched, conv.reqExclude, conv.reqSameAcctRetriesLeft)
 	var lineCB func(string) error
 	if onDelta != nil || onReasoning != nil || strictCheck != nil || conv.reqHasTools {
 		lineCB = func(line string) error {
@@ -1206,6 +1639,9 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 		// 降级：同一个号重试还是降级，直接交给上层（见 gemini.go 同一处）。
 		var mde *ModelDowngradedError
 		if errors.As(err, &mde) {
+			if branched && tracker.emitted == "" && rtracker.emitted == "" {
+				maybeAutoDeleteConv(conv)
+			}
 			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID,
 				UpstreamModel: mde.Reported, TotalMs: time.Since(t0).Milliseconds(),
 				Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, err
@@ -1322,6 +1758,9 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 		}
 		conv.tok26 = tok26 // 每轮更新（可能为空）
 		conv.turn++
+		conv.modelHex = mc.HexID
+		conv.modelMode = mc.Mode
+		conv.thinkWire = mc.thinkWire()
 		if pickedOK {
 			recordProxyResult(p.ID, true, "")
 		}
@@ -1340,6 +1779,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState, pending 
 			TTFBMs:            ttfb,
 			TotalMs:           time.Since(t0).Milliseconds(),
 			FabricatedTurnCut: fabricatedCut,
+			TaskSession:       conv.taskSession,
 		}
 		if conv.turn > 1 && conv.isLogin && conv.accountID > 0 && (mc.Mode == 3 || mc.Mode == 8) && !modelDowngraded(mc, result.UpstreamModel) {
 			noteAccountQuotaSpend(conv.accountID, quotaOptimisticContTurn)
@@ -1371,7 +1811,7 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	scope := convScopeKey(mc, tools, toolChoice, opt.requestScope)
 	declaredTools := declaredToolNameSet(tools)
 	prefixKeys := convPrefixKeysWithTools(messages, scope, opt.normalizeToolIDs, declaredTools)
-	conv, prefixLen, flight, releaseFlight := convTakeForCallWithSidecar(prefixKeys, opt.ctx, func(idx int) bool {
+	conv, prefixLen, flight, releaseFlight := convTakeForCallWithSidecar(prefixKeys, mc, opt.ctx, func(idx int) bool {
 		return idx < len(messages) && detectHermesSidecar(messages[idx:]) != sidecarNone
 	}, func(idx int, st *convState) bool {
 		return (st == nil || st.sidecarBaseKey == "") && idx < len(messages) && isOrphanedMultiTurnSidecar(messages[idx:])
@@ -1382,11 +1822,22 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 			releaseFlight()
 		}
 	}()
-	if conv != nil && conv.archived && conv.taskSession && rtCfg().BranchKeepTaskSession {
-		logf("[conv] 旧轮次属于 Task Session（命中 turn=%d prefix=%d/%d cid=%s），按配置新建高速 Task Session 重发历史（不走慢速 KDNZr）",
-			conv.turn, prefixLen, len(messages), conv.cid)
+	if conv != nil && conv.archived && (conv.taskSession || mc.TaskSession) {
+		logf("[conv] 旧轮次或目标模型属于 Task Session（命中 turn=%d prefix=%d/%d cid=%s srcTask=%v dstTask=%v），避免 Task 分支失忆改为新建会话重发历史",
+			conv.turn, prefixLen, len(messages), conv.cid, conv.taskSession, mc.TaskSession)
 		releaseFlight()
 		conv, prefixLen = nil, 0
+	}
+	if conv != nil && conv.archived && conv.isLogin && conv.accountID > 0 && mc.PinAccountID == 0 {
+		mode := effectiveStrictModelMode(rtCfg())
+		if mode != strictModeOff && isAccountCoolingForModel(conv.accountID, mc) {
+			if mode == strictModeStrict || hasSufficientAlternateAccount(mc, conv.accountID, nil) {
+				logf("[conv] 归档分支原账号 #%d 在 %s 上处于降级冷却，跳过无效分支直接切换健康账号重建会话",
+					conv.accountID, mc.Upstream)
+				releaseFlight()
+				conv, prefixLen = nil, 0
+			}
+		}
 	}
 	if conv != nil && !conv.isLogin && containsConversationImage(messages[prefixLen:]) {
 		releaseFlight()
@@ -1636,11 +2087,18 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 						a, _, perr = pickAccountForModel(mc, exclude)
 					}
 					if perr != nil {
-						// 换号时已经没号可挑：上一个号是取不到 XSRF 或空内容帧，就报它，别说成降级
+						// 换号时已经没号可挑：上一个号是取不到 XSRF 或空内容帧，就报它，别说成降级；
+						// 若开启 fallback_anon 且模型允许回落匿名（无附件），则继续走下方 a==nil 匿名兜底。
 						var unusable *convAccountUnusableError
 						if totalAttempts > 0 && errors.As(err, &unusable) {
-							break
+							if rtCfg().FallbackAnon && modelCanFallbackAnon(mc) && len(pending) == 0 {
+								perr = nil
+							} else {
+								break
+							}
 						}
+					}
+					if perr != nil {
 						var prevECE *emptyContentFrameError
 						if totalAttempts > 0 && errors.As(err, &prevECE) {
 							break
@@ -1657,11 +2115,16 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 						return "", nil, &StreamResult{}, perr
 					}
 					if a == nil {
-						if usedLoginAccount && (!rtCfg().FallbackAnon || modelNeedsLogin(mc)) {
+						if usedLoginAccount && (!rtCfg().FallbackAnon || !modelCanFallbackAnon(mc)) {
 							break
 						}
-						if modelNeedsLogin(mc) {
+						if !modelCanFallbackAnon(mc) {
 							return "", nil, &StreamResult{}, fmt.Errorf("%s requires a signed-in Google account cookie", mc.Upstream)
+						}
+						if mc.DefaultThinking {
+							mc.ThinkWire = thinkingNormal
+							mc.Thinking = false
+							mc.DefaultThinking = false
 						}
 					} else {
 						conv.cookie = a.Cookie
@@ -1754,6 +2217,33 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 				prefixLen = 0
 				parent = convState{}
 				conv = nil
+				nonThrottleTries++
+				continue
+			}
+			// 归档分支 KDNZr 失败（例如原网页会话已被手动删除或瞬时错误，且尚未向客户端吐字）：
+			// 在同一请求内平滑回退为新建会话重发历史，不把陈旧锚点变成 502。
+			var branchErr *convBranchError
+			if !fresh && parent.archived && sidecarBaseKey == "" &&
+				(res == nil || (res.Emitted == "" && res.EmittedReasoning == "")) &&
+				(opt.ctx == nil || opt.ctx.Err() == nil) &&
+				errors.As(err, &branchErr) {
+				fullPending, perr := collectImages(messages, "")
+				if perr != nil {
+					releaseFlight()
+					return "", nil, nil, &attachmentInputError{perr}
+				}
+				logf("[conv] 网页分支 KDNZr 失败（%v），自动回退为新建会话重发历史", branchErr.Err)
+				releaseFlight()
+				releaseFlight = func() {}
+				flight = nil
+				pending = fullPending
+				prompt, _ = messagesToPrompt(messages, tools, toolChoice)
+				latest = latestContextForFile(messages, rtCfg().MaxPromptBytes)
+				fresh = true
+				prefixLen = 0
+				parent = convState{}
+				conv = nil
+				retryAccountID = 0
 				nonThrottleTries++
 				continue
 			}
@@ -2085,9 +2575,10 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	if err != nil {
 		superseded := sidecarBaseKey != "" && isFlightSuperseded(flight)
 		if !fresh && !parent.archived && !superseded {
+			var unusable *convAccountUnusableError
+			accountBroken := errors.As(err, &unusable) && (xsrfErrBlamesCookie(unusable.Err) || errors.Is(err, errConvAccountDisabled))
 			if conv != nil && conv.preUpstream {
-				var unusable *convAccountUnusableError
-				if !(errors.As(err, &unusable) && (xsrfErrBlamesCookie(unusable.Err) || errors.Is(err, errConvAccountDisabled))) {
+				if !accountBroken {
 					if conv.cid == parent.cid && conv.cookie != "" {
 						parent.cookie = conv.cookie
 						parent.sapisid = conv.sapisid
@@ -2097,18 +2588,29 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 					}
 					return "", nil, res, err
 				}
-			} else if (errors.Is(err, context.Canceled) || (sidecarBaseKey == "" && opt.ctx != nil && errors.Is(opt.ctx.Err(), context.Canceled))) &&
-				parent.isLogin && webConversationID.MatchString(parent.cid) && strings.HasPrefix(parent.rid, "r_") {
+			} else if parent.isLogin && webConversationID.MatchString(parent.cid) && strings.HasPrefix(parent.rid, "r_") {
+				isCancel := errors.Is(err, context.Canceled) || (sidecarBaseKey == "" && opt.ctx != nil && errors.Is(opt.ctx.Err(), context.Canceled))
 				if sidecarBaseKey != "" {
-					convHandleSidecarPostUpstreamFailure(sidecarBaseKey, &parent, true)
+					if isCancel {
+						convHandleSidecarPostUpstreamFailure(sidecarBaseKey, &parent, true)
+						return "", nil, res, err
+					}
+				} else if !accountBroken {
+					// 主线续接发往上游后失败（取消、inner[31] 出错话术、超时、断流等）：
+					// parent.rid 在本轮前已稳定落盘服务端，不得丢弃或触发 autodel 误删 parent.cid；
+					// 置为 archived=true 保留为不可变 KDNZr 分支锚点，下次重试直接从本轮前精确分支，
+					// 避免一路退回更早轮次重传图片或重放多轮历史。
+					if conv != nil && conv.cid == parent.cid && conv.cookie != "" {
+						parent.cookie = conv.cookie
+						parent.sapisid = conv.sapisid
+					}
+					parent.archived = true
+					convPut(prefixKeys[prefixLen-1], &parent)
+					if conv != nil && conv.cid != "" && conv.cid != parent.cid {
+						maybeAutoDeleteOrphanConv(conv)
+					}
 					return "", nil, res, err
 				}
-				// On client cancellation after hitting upstream (e.g. steering mid-flight),
-				// preserve the pre-turn state as an archived branch anchor so the immediate
-				// follow-up can branch cleanly via KDNZr without racing on parent.cid.
-				parent.archived = true
-				convPut(prefixKeys[prefixLen-1], &parent)
-				return "", nil, res, err
 			}
 		}
 		if sidecarBaseKey != "" {
@@ -2205,6 +2707,9 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	}
 	// Save the exact logical assistant turn, including tool calls.
 	conv.sessionMeta = currSessionMeta
+	conv.modelHex = mc.HexID
+	conv.modelMode = mc.Mode
+	conv.thinkWire = mc.thinkWire()
 	keys := convPrefixKeysWithTools(conversationMessagesWithReply(messages, text, toolCalls), scope, opt.normalizeToolIDs, declaredTools)
 	if len(keys) > 0 {
 		convPut(keys[len(keys)-1], conv)

@@ -45,7 +45,9 @@ type geminiAPIRequest struct {
 	GenerationConfig struct {
 		CandidateCount int `json:"candidateCount"`
 		ThinkingConfig struct {
-			IncludeThoughts bool `json:"includeThoughts"`
+			IncludeThoughts bool   `json:"includeThoughts"`
+			ThinkingLevel   string `json:"thinkingLevel"`
+			ThinkingBudget  *int   `json:"thinkingBudget"`
 		} `json:"thinkingConfig"`
 	} `json:"generationConfig"`
 }
@@ -309,7 +311,7 @@ func writeGeminiCallError(w http.ResponseWriter, err error) {
 }
 
 func geminiModelInfo(name string, c ModelConfig) map[string]interface{} {
-	return map[string]interface{}{
+	info := map[string]interface{}{
 		"name":                       "models/" + name,
 		"baseModelId":                name,
 		"version":                    Version,
@@ -317,6 +319,10 @@ func geminiModelInfo(name string, c ModelConfig) map[string]interface{} {
 		"description":                c.Desc,
 		"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent", "countTokens"},
 	}
+	if supportsThinkingTiers(c) || c.TaskSession {
+		info["thinking"] = true
+	}
+	return info
 }
 
 // handleGeminiModels: GET /v1beta/models，跟 /v1/models 同一份清单。
@@ -424,10 +430,11 @@ func handleGeminiCountTokens(w http.ResponseWriter, r *http.Request, model strin
 
 // geminiTurn 是一次生成的结果，翻成 candidates 用。
 type geminiTurn struct {
-	text      string
-	reasoning string
-	calls     []ToolCall
-	artifacts []MediaArtifact
+	text        string
+	reasoning   string
+	calls       []ToolCall
+	artifacts   []MediaArtifact
+	taskSession bool
 }
 
 // newGeminiTurn 从 callGemini 的结果里取出要回给客户端的东西。
@@ -437,6 +444,7 @@ func newGeminiTurn(text string, calls []ToolCall, res *StreamResult) geminiTurn 
 	t := geminiTurn{text: text, calls: calls}
 	if res != nil {
 		t.reasoning = res.Reasoning
+		t.taskSession = res.TaskSession
 		if len(res.Artifacts) > 0 {
 			t.artifacts = res.Artifacts
 			t.text = strings.TrimSpace(extractResponseText(res.Raw))
@@ -467,18 +475,14 @@ func artifactParts(arts []MediaArtifact) []interface{} {
 }
 
 // geminiUsage 按 Google 的口径：candidatesTokenCount 不含思考，totalTokenCount 含。
-// 网页端只吐思考摘要，按 thoughts_token_multiplier 放大估算真实思考 Token 占用；
+// 网页端只吐思考摘要，按当前会话形态（Chat 默认 3x / Task 默认 10x）放大估算真实思考 Token 占用；
 // 工具调用（functionCall）也计入 candidatesTokenCount，避免纯调工具回合输出记成 0。
 func geminiUsage(prompt string, t geminiTurn) map[string]int {
 	in := countTokens(prompt)
 	out := countTokens(responseTextForStats(t.text, t.calls))
 	u := map[string]int{"promptTokenCount": in, "candidatesTokenCount": out, "totalTokenCount": in + out}
 	if t.reasoning != "" {
-		mult := rtCfg().ThoughtsTokenMultiplier
-		if mult < 1 {
-			mult = 1
-		}
-		th := countTokens(t.reasoning) * mult
+		th := thoughtsTokenCount(t.reasoning, t.taskSession)
 		u["thoughtsTokenCount"] = th
 		u["totalTokenCount"] += th
 	}
@@ -524,6 +528,23 @@ type geminiCall struct {
 	requestScope string
 }
 
+func applyGeminiThinkingOption(mc *ModelConfig, level string, budget *int) {
+	if mc == nil || !supportsThinkingTiers(*mc) {
+		return
+	}
+	if strings.TrimSpace(level) != "" {
+		if wire, ok := parseThinkingEffortLevel(level); ok {
+			setThinkingWire(mc, wire)
+			return
+		}
+	}
+	if budget != nil {
+		setThinkingWire(mc, thinkingWireFromBudget(*budget))
+		return
+	}
+	applyDefaultThinkingTier(mc)
+}
+
 func prepareGemini(w http.ResponseWriter, r *http.Request, model string) (*geminiCall, bool) {
 	req, messages, tools, toolChoice, ok := parseGeminiRequest(w, r)
 	if !ok {
@@ -534,6 +555,7 @@ func prepareGemini(w http.ResponseWriter, r *http.Request, model string) (*gemin
 		writeGeminiError(w, 400, err.Error())
 		return nil, false
 	}
+	applyGeminiThinkingOption(&modelCfg, req.GenerationConfig.ThinkingConfig.ThinkingLevel, req.GenerationConfig.ThinkingConfig.ThinkingBudget)
 	check := map[string]interface{}{}
 	if n := req.GenerationConfig.CandidateCount; n > 1 {
 		check["n"] = float64(n)

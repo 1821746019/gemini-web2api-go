@@ -1119,8 +1119,10 @@ const RT_GROUPS = [
         hint: '客户端没传 model 时用哪个' },
       { k: 'max_prompt_bytes', label: 'Prompt 字节上限', type: 'int', min: 0, max: 10000000,
         hint: '超了直接返回 400 context_length_exceeded。上游的墙实测在约 13 万 UTF-8 字节，按字节算跟语言无关（同字节数下中英文表现一致，而 token 数差 1.9 倍）。不拦的话上游从尾部静默截断，被吃掉的正是刚问的那句。0=不限' },
-      { k: 'thoughts_token_multiplier', label: '思考 Token 倍率', type: 'int', min: 1, max: 100,
-        hint: '网页端只返回摘要思考。在 Gemini 原生接口 usageMetadata 中按该倍率估算真实 thoughtsTokenCount 并计入 totalTokenCount，帮助客户端准确感知上下文窗口占用。默认 10（1=按原始摘要计）' },
+      { k: 'thoughts_token_multiplier', label: '思考 Token 倍率（Chat）', type: 'int', min: 1, max: 100,
+        hint: 'Chat Session（纯聊天会话）思考摘要的 Token 放大倍率，在 OpenAI / Anthropic / Gemini 三协议统一生效。默认 3（1=按原始摘要计）' },
+      { k: 'task_thoughts_token_multiplier', label: '思考 Token 倍率（Task）', type: 'int', min: 1, max: 100,
+        hint: 'Task Session（inner[49]=40）思考摘要的 Token 放大倍率，按当次会话实际形态自动选用，三协议统一生效。默认 10（1=按原始摘要计）' },
       { k: 'impersonate', label: 'TLS 指纹', type: 'text',
         hint: 'chrome_146 / chrome_144 / firefox_147 / safari_16_0 …' },
       { k: 'firefox_fingerprint', label: 'Firefox 指纹（实验）', type: 'bool',
@@ -1143,11 +1145,9 @@ const RT_GROUPS = [
       { k: 'temporary_chat', label: '临时对话', type: 'bool',
         hint: '走网页端原生「临时对话」（inner[45]=1）：会话压根不进账号的会话列表、不用于训练，比「自动删网页会话」更干净，还省掉那次删除请求。只登录态有意义；开了「服务端多轮续接」时不生效（临时对话不留列表，多轮要靠服务端留会话）' },
       { k: 'multi_turn', label: '服务端多轮续接', type: 'bool',
-        hint: '按完整历史匹配会话，命中后复用原账号，只发送全部新增消息。支持 function calling、多条工具结果和登录态图片（只上传增量）；回退旧轮次时自动分支。快照保存在内存，超过会话保留时长或重启后重建；开启「自动删网页会话」时过期会自动清理。默认开' },
-      { k: 'conv_ttl_min', label: '多轮会话保留时长（分钟）', type: 'int', min: 5, max: 10080,
-        hint: '多轮会话在内存中的滑动过期时间（按最后活跃时间算），过期后触发自动删网页会话。默认 720（12 小时，对齐 Gemini 4 隐式缓存持久层）；如需隔夜续聊可调至 1440（24 小时）' },
-      { k: 'branch_keep_task_session', label: '分支保持 Task Session', type: 'bool',
-        hint: '开（默认）：4 Neon / 付费 4 Hydrogen 等 Task Session（inner[49]=40）在分支或 rewind 时，不走网页 KDNZr 分支（KDNZr 会永久降速成 Chat Session），改为新建高速 Task Session 重发带轮次标注的历史（约 10s/轮）。关：一律走网页 KDNZr 分支（省当轮重传，但该分支后续每轮降速为 Chat Session）' },
+        hint: '按完整历史匹配会话，命中后复用原账号，只发送全部新增消息。支持 function calling、多条工具结果和登录态图片（只上传增量）；Chat 模型回退旧轮次或切换模型/思考档位时自动通过 KDNZr 分支，-task 模型分支或 rewind 时自动新建 Task Session。快照持久化在 SQLite，重启可恢复；开启「自动删网页会话」时满保留期自动清理。默认开' },
+      { k: 'conv_ttl_min', label: '多轮会话保留时长（分钟）', type: 'int', min: 5, max: 129600,
+        hint: '多轮会话按每个网页会话 cid 最后活跃时间计算的滑动过期时长（过期后触发自动删网页会话）。默认 43200（30 天），最长可设 129600（90 天）' },
       { k: 'image_upscale', label: '生图下载原图/放大', type: 'bool',
         hint: '出图后照网页「下载」按钮那样取图：Ultra 号的图会放大到宽高各 2 倍（1376×768 → 2752×1536），普通号拿到未重新压缩的原始文件（尺寸不变、画质更好）。每张图多一次请求，返回体积大几倍。只登录态生效，取不到就退回原来那张，不会重新生成。默认关' },
       { k: 'anon_first', label: '匿名优先', type: 'bool',
@@ -2721,9 +2721,12 @@ const I18N_EN = {
   'Cookie 保活间隔（分钟）': 'Cookie keepalive interval (min)',
   '后台定时保活间隔，默认 20。浏览器扩展近期已同步时自动跳过服务端 SIDCC 轮转以避免 429；0=关闭后台自动保活':
     'Background keepalive interval (default 20). Automatically skips server-side SIDCC rotation when the browser extension synced recently to prevent 429s; 0=disable background keepalive',
-  '思考 Token 倍率': 'Thinking token multiplier',
-  '网页端只返回摘要思考。在 Gemini 原生接口 usageMetadata 中按该倍率估算真实 thoughtsTokenCount 并计入 totalTokenCount，帮助客户端准确感知上下文窗口占用。默认 10（1=按原始摘要计）':
-    'Gemini Web only returns summarized thoughts. Multiplies thoughtsTokenCount (and adds to totalTokenCount) in Gemini native usageMetadata so clients accurately track context window usage. Default 10 (1=raw summary)',
+  '思考 Token 倍率（Chat）': 'Thinking token multiplier (Chat)',
+  'Chat Session（纯聊天会话）思考摘要的 Token 放大倍率，在 OpenAI / Anthropic / Gemini 三协议统一生效。默认 3（1=按原始摘要计）':
+    'Multiplier for summarized thinking tokens in Chat Session across OpenAI, Anthropic, and Gemini APIs. Default 3 (1=raw summary)',
+  '思考 Token 倍率（Task）': 'Thinking token multiplier (Task)',
+  'Task Session（inner[49]=40）思考摘要的 Token 放大倍率，按当次会话实际形态自动选用，三协议统一生效。默认 10（1=按原始摘要计）':
+    'Multiplier for summarized thinking tokens in Task Session (inner[49]=40), selected automatically per turn across OpenAI, Anthropic, and Gemini APIs. Default 10 (1=raw summary)',
   '自动删网页会话': 'Auto-delete web chat',
   '出完结果（或多轮会话过期/淘汰后）自动删掉 gemini.google.com 上留下的会话，免得登录号里堆一堆。只登录态生效，异步 best-effort，删失败不影响响应。默认开':
     'Automatically deletes conversations left on gemini.google.com after completion (or once multi-turn entries expire/evict) to prevent account clutter. Logged-in only, asynchronous best-effort; deletion failure does not affect responses. On by default',
@@ -2731,8 +2734,11 @@ const I18N_EN = {
   '走网页端原生「临时对话」（inner[45]=1）：会话压根不进账号的会话列表、不用于训练，比「自动删网页会话」更干净，还省掉那次删除请求。只登录态有意义；开了「服务端多轮续接」时不生效（临时对话不留列表，多轮要靠服务端留会话）':
     'Uses web-native "Temporary Chat" (inner[45]=1): conversations never enter account history and are not used for training. Cleaner than auto-delete and eliminates the delete request. Effective only when logged in; inactive if "Server multi-turn resume" is enabled (temporary chat leaves no history, multi-turn requires server sessions)',
   '服务端多轮续接': 'Server multi-turn resume',
-  '按完整历史匹配会话，命中后复用原账号，只发送全部新增消息。支持 function calling、多条工具结果和登录态图片（只上传增量）；回退旧轮次时自动通过网页原生分支创建独立会话。快照保存在内存，90 分钟过期或重启后重建；开启「自动删网页会话」时过期会自动清理。默认开':
-    'Matches sessions against full history, reuses the original account and sends all new messages. Supports function calling, batches of tool results, and incremental image uploads in signed-in conversations; rewinding to earlier turns automatically creates an independent web branch. In-memory snapshots expire after 90 minutes or a restart, and auto-delete cleans up expired chats when enabled. On by default',
+  '按完整历史匹配会话，命中后复用原账号，只发送全部新增消息。支持 function calling、多条工具结果和登录态图片（只上传增量）；Chat 模型回退旧轮次或切换模型/思考档位时自动通过 KDNZr 分支，-task 模型分支或 rewind 时自动新建 Task Session。快照持久化在 SQLite，重启可恢复；开启「自动删网页会话」时满保留期自动清理。默认开':
+    'Matches sessions against full history, reuses the original account, and sends only new messages. Supports function calling, batches of tool results, and incremental image uploads; Chat models branch natively via KDNZr on rewind or model/thinking switch, while -task models rebuild a fresh Task Session. Persisted in SQLite across restarts, and auto-delete cleans up conversations after TTL expires. On by default',
+  '多轮会话保留时长（分钟）': 'Multi-turn session TTL (min)',
+  '多轮会话按每个网页会话 cid 最后活跃时间计算的滑动过期时长（过期后触发自动删网页会话）。默认 43200（30 天），最长可设 129600（90 天）':
+    'Sliding TTL per web conversation cid based on last activity (triggers auto-delete once expired). Default 43200 (30 days), max 129600 (90 days)',
   '生图下载原图/放大': 'Full-size image download',
   '出图后照网页「下载」按钮那样取图：Ultra 号的图会放大到宽高各 2 倍（1376×768 → 2752×1536），普通号拿到未重新压缩的原始文件（尺寸不变、画质更好）。每张图多一次请求，返回体积大几倍。只登录态生效，取不到就退回原来那张，不会重新生成。默认关':
     'Fetches generated images the way the web app\'s Download button does: on Ultra accounts the image is upscaled 2× in each dimension (1376×768 → 2752×1536); other accounts get the original file instead of the recompressed preview (same size, better quality). One extra request per image and a several-times larger response. Signed-in only; if it fails the regular image is returned, nothing is regenerated. Off by default',

@@ -140,21 +140,27 @@ func conversationTestTools() []map[string]interface{} {
 	return []map[string]interface{}{{"type": "function", "function": map[string]interface{}{"name": "read_file", "parameters": map[string]interface{}{"type": "object"}}}}
 }
 
-func TestConversationScopeSeparatesModelToolsAndRequests(t *testing.T) {
-	mc := Models["gemini-3.5-flash-lite"]
+func TestConversationScopeSeparatesToolsAndRequestsButSharesTextModelsAndThinking(t *testing.T) {
+	mc := Models["gemini-4-neon"]
 	tools := conversationTestTools()
 	base := convScopeKey(mc, tools, "auto", "thread-one")
-	otherModel, otherThinking := mc, mc
-	otherModel.Mode++
+	otherModel := Models["gemini-4-hydrogen"]
+	otherThinking := mc
 	otherThinking.ThinkWire = thinkingExtended
+	// 文本模型切换模型或思考档位共享同一历史前缀树（由 convTakeLocked 检测配置变更并强制走 KDNZr 分支）
+	if got := convScopeKey(otherModel, tools, "auto", "thread-one"); got != base {
+		t.Errorf("text model switch must share history scope so it can KDNZr-branch instead of replaying full history")
+	}
+	if got := convScopeKey(otherThinking, tools, "auto", "thread-one"); got != base {
+		t.Errorf("thinking tier switch must share history scope so it can KDNZr-branch")
+	}
 	otherTools := conversationTestTools()
 	otherTools[0]["function"].(map[string]interface{})["description"] = "changed schema"
 	for label, key := range map[string]string{
-		"model":    convScopeKey(otherModel, tools, "auto", "thread-one"),
-		"thinking": convScopeKey(otherThinking, tools, "auto", "thread-one"),
-		"tools":    convScopeKey(mc, otherTools, "auto", "thread-one"),
-		"choice":   convScopeKey(mc, tools, "required", "thread-one"),
-		"request":  convScopeKey(mc, tools, "auto", "thread-two"),
+		"media":   convScopeKey(Models["gemini-image"], tools, "auto", "thread-one"),
+		"tools":   convScopeKey(mc, otherTools, "auto", "thread-one"),
+		"choice":  convScopeKey(mc, tools, "required", "thread-one"),
+		"request": convScopeKey(mc, tools, "auto", "thread-two"),
 	} {
 		if key == base {
 			t.Errorf("%s must start a different conversation scope", label)
@@ -1647,7 +1653,7 @@ func TestHermesBackgroundSkillReviewSharesMainSessionAndResumesUserMsg3(t *testi
 	resetConversationTestState(t)
 	seedConversationTestLogin(t, "hermes-sidecar")
 	rtMu.Lock()
-	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.BranchKeepTaskSession = true, false, true
+	rtVal.MultiTurn, rtVal.AnonFirst = true, false
 	rtMu.Unlock()
 
 	var sentCIDs []string
@@ -1686,7 +1692,7 @@ func TestHermesBackgroundSkillReviewSharesMainSessionAndResumesUserMsg3(t *testi
 	})
 
 	tools := conversationTestTools()
-	mc := Models["gemini-4-neon"]
+	mc := Models["gemini-4-neon-task"]
 
 	// Main turns 1 & 2
 	h1 := []map[string]interface{}{{"role": "user", "content": "UserMsg1"}}
@@ -1821,7 +1827,7 @@ func TestUserMsg3WaitsForInFlightBackgroundReviewAndSupersedesOnTimeout(t *testi
 	resetConversationTestState(t)
 	seedConversationTestLogin(t, "sidecar-wait")
 	rtMu.Lock()
-	rtVal.MultiTurn, rtVal.AnonFirst, rtVal.BranchKeepTaskSession = true, false, true
+	rtVal.MultiTurn, rtVal.AnonFirst = true, false
 	rtMu.Unlock()
 	oldWait := sidecarFlightWaitTimeout
 	sidecarFlightWaitTimeout = 800 * time.Millisecond
@@ -1861,7 +1867,7 @@ func TestUserMsg3WaitsForInFlightBackgroundReviewAndSupersedesOnTimeout(t *testi
 	})
 
 	tools := conversationTestTools()
-	mc := Models["gemini-4-neon"]
+	mc := Models["gemini-4-neon-task"]
 	h1 := []map[string]interface{}{{"role": "user", "content": "UserMsg1"}}
 	if _, _, _, err := callGeminiConv(h1, mc, tools, "auto", nil, nil); err != nil {
 		t.Fatal(err)
@@ -1912,7 +1918,7 @@ func TestUserMsg3WaitsForInFlightBackgroundReviewAndSupersedesOnTimeout(t *testi
 		resetConversationTestState(t)
 		seedConversationTestLogin(t, "sidecar-supersede")
 		rtMu.Lock()
-		rtVal.MultiTurn, rtVal.AnonFirst, rtVal.BranchKeepTaskSession = true, false, true
+		rtVal.MultiTurn, rtVal.AnonFirst = true, false
 		rtMu.Unlock()
 		oldWait2 := sidecarFlightWaitTimeout
 		sidecarFlightWaitTimeout = 80 * time.Millisecond
@@ -1990,7 +1996,7 @@ func TestBackgroundReviewTurn2PostUpstreamFailureAndCancelCleanBaseKey(t *testin
 		resetConversationTestState(t)
 		seedConversationTestLogin(t, "sidecar-fail")
 		rtMu.Lock()
-		rtVal.MultiTurn, rtVal.AnonFirst, rtVal.BranchKeepTaskSession = true, false, true
+		rtVal.MultiTurn, rtVal.AnonFirst = true, false
 		rtMu.Unlock()
 		var seq int
 		stubConversationTestTurn(t, func(prompt string, _ ModelConfig, st *convState) (*StreamResult, error) {
@@ -2079,7 +2085,7 @@ func TestUserMsgWaitsAcrossRev1ToRev2HandoffAndSupersededPreUpstreamCleansUp(t *
 
 		gotCh := make(chan *convState, 1)
 		go func() {
-			got, _, _, rel := convTakeForCallWithSidecar([]string{"base", "user2"}, context.Background(), nil, nil)
+			got, _, _, rel := convTakeForCallWithSidecar([]string{"base", "user2"}, ModelConfig{}, context.Background(), nil, nil)
 			rel()
 			gotCh <- got
 		}()
@@ -2112,7 +2118,7 @@ func TestUserMsgWaitsAcrossRev1ToRev2HandoffAndSupersededPreUpstreamCleansUp(t *
 		resetConversationTestState(t)
 		seedConversationTestLogin(t, "sidecar-sup-pre")
 		rtMu.Lock()
-		rtVal.MultiTurn, rtVal.AnonFirst, rtVal.BranchKeepTaskSession = true, false, true
+		rtVal.MultiTurn, rtVal.AnonFirst = true, false
 		rtMu.Unlock()
 		oldWait := sidecarFlightWaitTimeout
 		sidecarFlightWaitTimeout = 80 * time.Millisecond
@@ -2146,7 +2152,7 @@ func TestUserMsgWaitsAcrossRev1ToRev2HandoffAndSupersededPreUpstreamCleansUp(t *
 		})
 
 		tools := conversationTestTools()
-		mc := Models["gemini-4-neon"]
+		mc := Models["gemini-4-neon-task"]
 		h1 := []map[string]interface{}{{"role": "user", "content": "U1"}}
 		if _, _, _, err := callGeminiConv(h1, mc, tools, "auto", nil, nil); err != nil {
 			t.Fatal(err)
@@ -2212,7 +2218,7 @@ func TestIdleContinuationInjectsSandboxOverrideReminderOnce(t *testing.T) {
 	})
 
 	tools := conversationTestTools()
-	mc := Models["gemini-4-neon"]
+	mc := Models["gemini-4-neon-task"]
 
 	// Turn 1: fresh session.
 	h1 := []map[string]interface{}{{"role": "user", "content": "Msg1"}}

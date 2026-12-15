@@ -374,22 +374,33 @@ func TestGeminiUsageThoughtsMultiplierAndToolCalls(t *testing.T) {
 		rtMu.Unlock()
 	}()
 	rtMu.Lock()
-	rtVal.ThoughtsTokenMultiplier = 10
+	rtVal.ThoughtsTokenMultiplier = 3
+	rtVal.TaskThoughtsTokenMultiplier = 10
 	rtMu.Unlock()
 
 	calls := []ToolCall{{ID: "call_1", Type: "function", Function: ToolCallFunction{Name: "run_command", Arguments: `{"command":"go test ./..."}`}}}
 	turn := geminiTurn{reasoning: "summary reasoning text", calls: calls}
 	u := geminiUsage("hello world", turn)
 
-	wantThought := countTokens(turn.reasoning) * 10
-	if u["thoughtsTokenCount"] != wantThought {
-		t.Fatalf("thoughtsTokenCount=%d, want %d (10x)", u["thoughtsTokenCount"], wantThought)
+	wantChatThought := countTokens(turn.reasoning) * 3
+	if u["thoughtsTokenCount"] != wantChatThought {
+		t.Fatalf("chat thoughtsTokenCount=%d, want %d (3x)", u["thoughtsTokenCount"], wantChatThought)
 	}
 	if u["candidatesTokenCount"] == 0 {
 		t.Fatalf("expected non-zero candidatesTokenCount for functionCall turn: %v", u)
 	}
 	if u["totalTokenCount"] != u["promptTokenCount"]+u["candidatesTokenCount"]+u["thoughtsTokenCount"] {
 		t.Fatalf("totalTokenCount mismatch: %v", u)
+	}
+
+	taskTurn := geminiTurn{reasoning: "summary reasoning text", calls: calls, taskSession: true}
+	ut := geminiUsage("hello world", taskTurn)
+	wantTaskThought := countTokens(taskTurn.reasoning) * 10
+	if ut["thoughtsTokenCount"] != wantTaskThought {
+		t.Fatalf("task thoughtsTokenCount=%d, want %d (10x)", ut["thoughtsTokenCount"], wantTaskThought)
+	}
+	if ut["totalTokenCount"] != ut["promptTokenCount"]+ut["candidatesTokenCount"]+ut["thoughtsTokenCount"] {
+		t.Fatalf("task totalTokenCount mismatch: %v", ut)
 	}
 }
 

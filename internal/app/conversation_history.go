@@ -36,6 +36,13 @@ func conversationRequestScope(r *http.Request, promptCacheKey, user string) stri
 	for _, action := range []string{":generateContent", ":streamGenerateContent"} {
 		path = strings.TrimSuffix(path, action)
 	}
+	// Gemini 原生路径把模型名嵌在 URL 里（/v1beta/models/<model>），归一化后跨模型切换才能共享前缀树并走 KDNZr 分支。
+	for _, prefix := range []string{"/v1beta/models/", "/v1/models/"} {
+		if strings.HasPrefix(path, prefix) {
+			path = strings.TrimSuffix(prefix, "/")
+			break
+		}
+	}
 	b, _ := json.Marshal([]string{path, credential, promptCacheKey, user})
 	return hashStr(string(b))
 }
@@ -181,10 +188,11 @@ func useMultiTurn(mc ModelConfig, messages []map[string]interface{}) bool {
 	return true
 }
 
-// Model/tool policy changes require a fresh upstream conversation because the
-// retained history contains the original tool instructions and model state.
-// Tools are canonicalized order-independently so reordering the same tool set
-// does not invalidate continuation prefixes.
+// convScopeKey 标识可共享历史前缀树的会话作用域：
+//   - 文本模型（Tool == 0）不再把模型 HexID/Mode 与思考档位 thinkWire 放进 scope，
+//     以便在同会话中途切换模型或思考档位时命中同一前缀树并触发 KDNZr 分支，而不是重放全部历史；
+//   - 工具定义/tool_choice 仍留在 scope 中，因为首轮工具调用协议指令已写入服务端历史；
+//   - 媒体工具（Tool != 0）按工具位隔离，避免与文本对话互相命中。
 func convScopeKey(mc ModelConfig, tools []map[string]interface{}, choice interface{}, requestScope string) string {
 	var canonicalTools []string
 	if len(tools) > 0 {
@@ -196,14 +204,18 @@ func convScopeKey(mc ModelConfig, tools []map[string]interface{}, choice interfa
 		sort.Strings(canonicalTools)
 	}
 	mode, forced := parseToolChoice(choice)
+	modelHex, modelMode := "", 0
+	if mc.Tool != 0 {
+		modelHex, modelMode = mc.HexID, mc.Mode
+	}
 	b, _ := json.Marshal(struct {
 		Version              int
 		Caller, Model        string
-		Mode, Thinking, Tool int
+		Mode, Tool           int
 		Account              int64
 		Tools                []string
 		ToolMode, ForcedTool string
-	}{1, requestScope, mc.HexID, mc.Mode, mc.thinkWire(), mc.Tool, mc.PinAccountID, canonicalTools, mode, forced})
+	}{2, requestScope, modelHex, modelMode, mc.Tool, mc.PinAccountID, canonicalTools, mode, forced})
 	return hashStr(string(b))
 }
 
